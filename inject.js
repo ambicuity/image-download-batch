@@ -277,7 +277,7 @@
      * ------------------------------------------------------------------ */
     // Expose a tiny debug API under a namespaced global so it never collides.
     window.__idbInject = {
-        version: '1.0.3',
+        version: '1.0.4',
         highlight: applyHighlights,
         clear: clearHighlights,
         debug: debugEnabled

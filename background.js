@@ -225,6 +225,10 @@
               var error = chrome.runtime.lastError;
               sendResponse(error ? { success: false, error: error.message } : { success: true, id: id });
             });
+          }).catch(function (error) {
+            // Name resolution must never leave the popup hanging: a rejected
+            // promise would otherwise swallow the request with no response.
+            sendResponse({ success: false, error: (error && error.message) || 'Could not resolve the file name.' });
           });
           return true;
         }

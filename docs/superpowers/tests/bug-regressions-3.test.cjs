@@ -1,6 +1,6 @@
 // Run with: node --test docs/superpowers/tests/bug-regressions-3.test.cjs
 //
-// Third audit pass (R1–R10). Each test reproduces one concrete defect against the
+// Third audit pass (R1–R12). Each test reproduces one concrete defect against the
 // shipped controllers using VM-loaded real source and Chrome/DOM doubles.
 //
 // R1  per-card downloads always use index 1
@@ -568,4 +568,22 @@ test('R10: the page highlights the original image even when the grid shows the f
   window.__idbInject.highlight([upgraded], [original]);
   assert.equal(img.classes.has('idb-img-highlight'), true,
     'the image the page actually renders is highlighted');
+});
+
+/* -------------------------------------------------------------------------- *
+ * R12 — a rejected file-name resolution leaves the download request hanging
+ * -------------------------------------------------------------------------- */
+
+test('R12: a failed file-name resolution still answers the download request', async () => {
+  const w = worker3();
+  // Simulate name resolution rejecting (e.g. the extensionless-URL lookup fails).
+  vm.runInContext('resolveFinalName = function () { return Promise.reject(new Error("boom")); };', w.context);
+  const response = await Promise.race([
+    w.send({ msg: 'downloadImage', url: 'https://cdn.test/photo.jpg', index: 1 }),
+    new Promise(resolve => setTimeout(() => resolve('no-response'), 500))
+  ]);
+  assert.notEqual(response, 'no-response',
+    'the worker answers even when name resolution rejects');
+  assert.equal(response.success, false,
+    'the failed download is reported instead of hanging');
 });
