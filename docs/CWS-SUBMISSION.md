@@ -1,6 +1,6 @@
 # Chrome Web Store — Submission Readiness
 
-Reference for publishing **Image Download - Batch** (Manifest V3, v1.0.4) to the
+Reference for publishing **Image Download - Batch** (Manifest V3, v1.1.0) to the
 Chrome Web Store. Copy the text below into the dashboard's **Privacy practices**
 tab; it matches the permissions in `manifest.json`.
 
@@ -13,15 +13,16 @@ Everything in the extension serves that one purpose.
 
 | Permission | Justification |
 |---|---|
-| `activeTab` | Area capture: after the user clicks the toolbar icon, `captureVisibleTab` screenshots the current tab so the user can crop a region into an image. |
+| `activeTab` | Reading the images of the page on which the user opens the extension. Also area capture: `captureVisibleTab` screenshots the current tab so the user can crop a region into an image. |
 | `downloads` | Saving discovered images to the user's computer, individually or as a ZIP. |
 | `scripting` | Injecting the image scraper into the active tab to find images (`<img>`, `srcset`, `<picture>`, CSS backgrounds, SVG, shadow DOM, lazy-loaded, `og:image`, video posters, etc.), and the area-capture overlay. |
 | `storage` | Persisting the user's download options and UI preferences locally. |
 | `sidePanel` | Optional side-panel display mode for persistent access while browsing. |
 | `contextMenus` | The right-click "Download all images on this page" action. |
-| `host_permissions: http://*/*, https://*/*` | A general-purpose image downloader must read image URLs on **whatever page the user is on**; the target site is not known in advance. All processing is local — no data leaves the browser. |
+| `offscreen` | Image conversion with WebAssembly codecs (AVIF, JPEG XL, HEIC), which a service worker cannot load. |
+| `optional_host_permissions: http://*/*, https://*/*` | Not granted at installation. The user is asked when a feature has to read image files from the websites that host them (convert, resize, ZIP, compare, colours, origin check) or linked pages. The sites are not known in advance. All processing is local — no data leaves the browser. |
 
-**Remote code:** No. All JavaScript ships in the package (JSZip and jQuery are vendored).
+**Remote code:** No. All JavaScript and WebAssembly ships in the package (jQuery and the codecs in `codecs/` are vendored). The CSP allows `'wasm-unsafe-eval'` for those codecs only.
 
 **Data usage:** Collects none of the listed data types. Certify all three
 statements (no selling, no unrelated use, no creditworthiness use).
@@ -34,18 +35,17 @@ Privacy policy: `PRIVACY-POLICY.md` (publish it at a public URL for the dashboar
 
 ## Known items a reviewer might flag (and the response)
 
-1. **Broad host permissions** — expected for this category; justified above. Cannot
-   be narrowed without breaking the core "download from any page" function.
-2. **`new Function()` in bundled vendor code** — present in webpack polyfills
-   (`popup.js` globalThis shim, `733.js`/JSZip `setImmediate` shim). Both are
-   guarded / rarely reached and are standard library output; the default MV3 CSP
-   is not violated in normal flows. Removing them requires re-bundling from source.
+1. **Broad optional host permissions** — nothing is granted at installation; each
+   request follows a click and names the sites, or asks for all sites when more
+   than eight are needed.
+2. **WebAssembly** — unmodified builds of libavif, libjxl and libheif; sources and
+   versions are listed in `codecs/README.md`.
 3. **`.LICENSE.txt` files** — kept next to bundled JS for third-party license
    compliance; do not delete.
 
 ## Pre-submission checklist
 - [x] `update_url` removed from manifest (CWS rejects it in uploaded packages)
-- [x] `version` = 1.0.4
+- [x] `version` = 1.1.0
 - [x] Unused `declarativeNetRequest` permission removed
 - [x] `activeTab` declared (required for area capture)
 - [x] 16 / 48 / 128 px icons declared

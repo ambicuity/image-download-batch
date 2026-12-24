@@ -34,8 +34,21 @@
   /** Session-storage key holding a batch that awaits the user's confirmation. */
   var PENDING_BATCH_KEY = 'imgdl_pendingBatch';
 
+  /** Chrome rejects messages over 64 MB; stay well below it. */
+  var MAX_MESSAGE_CHARS = 16 * 1024 * 1024;
+
   /** Parallel fetch/convert limit for ZIP entries; queued work must not eat its timeout. */
   var ZIP_CONCURRENCY = 6;
+
+  /** Cards added at a time; the rest follow as the user scrolls. */
+  var CARD_BATCH = 60;
+  /** With the plain ZIP type Chrome would rename the file to .zip. */
+  var CBZ_TYPE = 'application/vnd.comicbook+zip';
+
+  var CARD_PRELOAD_MARGIN = '1200px';
+
+  /** Images measured at the same time when their card is not on screen. */
+  var PROBE_CONCURRENCY = 24;
 
   /** Storage key prefix used by every preference. */
   var PREF_PREFIX = 'imgdl_';
@@ -57,12 +70,22 @@
     DOWNLOAD_OPTIONS_ENABLED: PREF_PREFIX + 'downloadOptionsEnabled',
     SIZE_TYPE: PREF_PREFIX + 'sizetype',
     MIN_WIDTH: PREF_PREFIX + 'minwidth',
-    MIN_HEIGHT: PREF_PREFIX + 'minheight'
+    MIN_HEIGHT: PREF_PREFIX + 'minheight',
+    QUALITY: PREF_PREFIX + 'quality',
+    MAX_SIZE: PREF_PREFIX + 'maxsize',
+    SKIP_DOWNLOADED: PREF_PREFIX + 'skipdownloaded',
+    METADATA: PREF_PREFIX + 'metadata',
+    SAVE_TO: PREF_PREFIX + 'saveto'
   };
 
   /** Recognised image file extensions (for type filtering & display). */
   var IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg',
-    'bmp', 'ico', 'tif', 'tiff', 'jfif', 'heic', 'heif'];
+    'bmp', 'ico', 'tif', 'tiff', 'jfif', 'heic', 'heif', 'jxl'];
+
+  /** Images smaller than this on both sides count as icons. */
+  var ICON_MAX_SIZE = 64;
+
+  var DEFAULT_QUALITY = 92;
 
   /**
    * Global mutable state — kept in one object so it's easy to reason about.
@@ -71,6 +94,10 @@
     tabId: -1,
     tabUrl: '',
     tabWindowId: null,
+    tabTitle: '',
+    tabIncognito: false,
+    // Card last toggled, the other end of a Shift-click range.
+    lastToggledUrl: null,
     isSidePanel: new URLSearchParams(window.location.search).get('view') === 'sidePanel',
     scrapeId: 0,
     allImages: [],
@@ -83,7 +110,9 @@
       type: 'any',
       layout: 'any',
       url: '',
-      sort: 'pixels'
+      sort: 'pixels',
+      minBytes: 0,
+      hideIcons: false
     },
     downloadOptions: {
       saveFileAs: 'SYSTEM_NAME',
@@ -91,8 +120,18 @@
       saveFolderName: '',
       convertFrom: '',
       convertTo: 'jpeg',
-      downloadAsZip: false
+      downloadAsZip: false,
+      quality: DEFAULT_QUALITY,
+      maxSize: 0,
+      skipDownloaded: false,
+      metadata: 'keep',
+      saveTo: 'downloads'
     },
+    // Filters added by other modules, as name -> function(image) -> boolean.
+    extraFilters: {},
+    // The filtered, sorted images, and how many of them have a card.
+    visible: [],
+    cardLimit: CARD_BATCH,
     // Internal preference cache (populated by readPreferences).
     _prefDisplayMode: 'popup',
     _prefBiggerView: false,
@@ -211,6 +250,8 @@
         state.tabId = tab.id;
         state.tabUrl = tab.url || '';
         state.tabWindowId = tab.windowId;
+        state.tabTitle = tab.title || '';
+        state.tabIncognito = !!tab.incognito;
         connectPort();
         startScraping();
       });
@@ -276,17 +317,21 @@
     var allFrames = !!state._prefAllFrames;
     var target = { tabId: state.tabId, allFrames: allFrames };
 
+    // Highlighting on the page; the script ignores being added twice.
+    chrome.scripting.executeScript({ target: target, files: ['inject.js'] }, function () { void chrome.runtime.lastError; });
     chrome.scripting.executeScript(
       { target: target, files: ['imageScraper.js'] },
       function (results) {
         if (scrapeId !== state.scrapeId) { void chrome.runtime.lastError; return; }
         if (chrome.runtime.lastError) {
-          showScrapeError(chrome.runtime.lastError.message || 'Scraping failed');
+          var failure = chrome.runtime.lastError.message || 'Scraping failed';
           finishScraping([]);
+          var report = new CustomEvent('imagebatch:scanfailed', { cancelable: true, detail: failure });
+          if (document.dispatchEvent(report)) showScrapeError(failure);
           return;
         }
         var urls = collectImageUrls(results);
-        finishScraping(urls.urls, urls.aliasMap);
+        finishScraping(urls.urls, urls.aliasMap, urls.alts, urls.licenses);
       }
     );
   }
@@ -305,10 +350,14 @@
     var seen = Object.create(null);
     var out = [];
     var aliasMap = Object.create(null);
-    if (!results) return { urls: out, aliasMap: aliasMap };
+    var alts = Object.create(null);
+    var licenses = Object.create(null);
+    if (!results) return { urls: out, aliasMap: aliasMap, alts: alts, licenses: licenses };
     for (var i = 0; i < results.length; i++) {
       var res = results[i] && results[i].result;
       if (!res || !res.images) continue;
+      Object.assign(alts, res.alts);
+      Object.assign(licenses, res.licenses);
       if (Array.isArray(res.aliases)) {
         for (var a = 0; a < res.aliases.length; a++) {
           var alias = res.aliases[a];
@@ -326,11 +375,11 @@
         out.push(key);
       }
     }
-    return { urls: out, aliasMap: aliasMap };
+    return { urls: out, aliasMap: aliasMap, alts: alts, licenses: licenses };
   }
 
   /** Scraping is done (success or cancelled) — render and reset UI. */
-  function finishScraping(urls, aliasMap) {
+  function finishScraping(urls, aliasMap, alts, licenses) {
     state.isScraping = false;
     hide(byId('stopImageSearch'));
     hide(byId('spinner'));
@@ -338,10 +387,18 @@
 
     state.selectedUrls.clear();
     state.imageAliases = aliasMap || Object.create(null);
+    state.lastToggledUrl = null;
+    alts = alts || {};
+    licenses = licenses || {};
+    state.cardLimit = CARD_BATCH;
     state.allImages = urls.map(function (url, idx) {
+      var original = state.imageAliases[url] || url;
       return {
         url: url,
-        original: state.imageAliases[url] || url,
+        original: original,
+        alt: alts[url] || alts[original] || '',
+        pageLicense: licenses[url] || licenses[original] || null,
+        pageTitle: state.tabTitle, pageUrl: state.tabUrl,
         index: idx, w: 0, h: 0, loaded: false
       };
     });
@@ -351,6 +408,32 @@
       if (!img.loaded && !img.probing) probeImageDimensions(img, null);
     });
     showFoundCount(urls.length);
+    document.dispatchEvent(new CustomEvent('imagebatch:scanned'));
+  }
+
+  /**
+   * Add images found by another route (auto-scroll, other tabs, pasted URLs).
+   * @param {Array<{url: string, alt?: string, pageTitle?: string, pageUrl?: string}>} found
+   * @returns {number} how many were not in the grid yet
+   */
+  function addImages(found) {
+    var known = new Set();
+    state.allImages.forEach(function (img) { known.add(img.url); known.add(img.original); });
+    var added = found.filter(function (entry) {
+      if (known.has(entry.url)) return false;
+      known.add(entry.url);
+      return true;
+    }).map(function (entry, i) {
+      return Object.assign({ alt: '', pageTitle: '', pageUrl: '' }, entry, {
+        original: entry.url, index: state.allImages.length + i, w: 0, h: 0, loaded: false
+      });
+    });
+    if (!added.length) return 0;
+    state.allImages = state.allImages.concat(added);
+    renderImages();
+    added.forEach(function (img) { probeImageDimensions(img, null); });
+    showFoundCount(state.allImages.length);
+    return added.length;
   }
 
   /** Update the "Found N images" label and show the reload button. */
@@ -382,27 +465,63 @@
   // Section 4 — Image card rendering
   // ---------------------------------------------------------------------------
 
+  var cardCache = new WeakMap();
+  var gridEnd = null;
+
+  /** The card of an image, built once and reused each time the grid is redrawn. */
+  function cardFor(img) {
+    var card = cardCache.get(img);
+    if (card) {
+      showSelection(card, state.selectedUrls.has(img.url));
+      updateCardMeta(card, img);
+      return card;
+    }
+    card = buildImageCard(img);
+    cardCache.set(img, card);
+    probeImageDimensions(img, card);
+    return card;
+  }
+
   /**
-   * Clear #imgsContainer and build a card for every image in state.allImages
-   * (filtered/sorted), then probe each image for dimensions.
+   * Show the filtered and sorted images. Only the first ones get a card at
+   * once: pages can hold thousands of images. Everything else (selection,
+   * downloads, exports) works on state.visible, not on the cards.
    */
   function renderImages() {
     var container = byId('imgsContainer');
     if (!container) return;
 
-    // Remove existing cards (keep the spinner, which is a child element).
-    qsa('.imgContainer', container).forEach(function (c) { c.remove(); });
-
-    var visible = applyFiltersAndSort(state.allImages);
-
-    visible.forEach(function (img) {
-      var card = buildImageCard(img);
-      container.appendChild(card);
-      probeImageDimensions(img, card);
-    });
-
+    state.visible = applyFiltersAndSort(state.allImages);
+    var limit = typeof IntersectionObserver === 'undefined' ? state.visible.length : state.cardLimit;
+    var wanted = state.visible.slice(0, limit).map(cardFor);
+    var shown = qsa('.imgContainer', container);
+    var isSame = shown.length === wanted.length && shown.every(function (card, i) { return card === wanted[i]; });
+    if (!isSame) {
+      // Moving a card drops the keyboard focus, so put it back afterwards.
+      var focused = document.activeElement;
+      shown.forEach(function (card) { card.remove(); });
+      wanted.forEach(function (card) { container.appendChild(card); });
+      if (focused && focused !== document.activeElement && container.contains(focused)) focused.focus({ preventScroll: true });
+    }
+    watchGridEnd(container);
     updateSelectAllState();
     sendSelectedImagesToTab();
+  }
+
+  /** Add the next cards shortly before the user reaches the last one. */
+  function watchGridEnd(container) {
+    if (typeof IntersectionObserver === 'undefined') return;
+    if (gridEnd) gridEnd.disconnect();
+    var last = state.visible.length > state.cardLimit && container.lastElementChild;
+    if (!last) return;
+    gridEnd = new IntersectionObserver(function (entries) {
+      if (!entries.some(function (entry) { return entry.isIntersecting; })) return;
+      state.visible.slice(state.cardLimit, state.cardLimit + CARD_BATCH).map(cardFor)
+        .forEach(function (card) { container.appendChild(card); });
+      state.cardLimit += CARD_BATCH;
+      watchGridEnd(container);
+    }, { rootMargin: CARD_PRELOAD_MARGIN, scrollMargin: CARD_PRELOAD_MARGIN });
+    gridEnd.observe(last);
   }
 
   /**
@@ -421,14 +540,9 @@
     thumb.className = 'imgThumb';
     thumb.alt = '';
     thumb.loading = 'lazy';
-    function markThumbFailed() {
-      thumb.classList.add('imgThumb--error');
-      thumb.removeAttribute('src');
-      thumb.setAttribute('data-error', '1');
-    }
     thumb.onerror = function () {
       img.failed = true;
-      markThumbFailed();
+      markThumbFailed(thumb);
     };
     thumb.onload = function () {
       var changed = !img.loaded || img.w !== thumb.naturalWidth || img.h !== thumb.naturalHeight;
@@ -439,7 +553,7 @@
       if (changed) refreshDimensionFilters();
     };
     // Known-broken URLs are not re-requested each time the grid re-renders.
-    if (img.failed) markThumbFailed(); else thumb.src = img.url;
+    if (img.failed) markThumbFailed(thumb); else thumb.src = img.url;
     card.appendChild(thumb);
 
     // Selection checkbox.
@@ -448,14 +562,10 @@
     cb.className = 'imgCheckbox';
     cb.checked = state.selectedUrls.has(img.url);
     toggleClass(card, 'imgSelected', cb.checked);
-    cb.setAttribute('aria-label', 'Select image');
-    cb.addEventListener('click', function (e) { e.stopPropagation(); });
-    cb.addEventListener('change', function () {
-      if (cb.checked) state.selectedUrls.add(img.url);
-      else state.selectedUrls.delete(img.url);
-      toggleClass(card, 'imgSelected', cb.checked);
-      updateSelectAllState();
-      sendSelectedImagesToTab();
+    cb.setAttribute('aria-label', 'Select ' + describeImage(img));
+    cb.addEventListener('click', function (e) {
+      e.stopPropagation();
+      setSelected(img, cb.checked, e.shiftKey);
     });
     card.appendChild(cb);
 
@@ -470,6 +580,9 @@
     actions.className = 'imgActions';
     card.appendChild(actions);
 
+    actions.appendChild(actionButton('previewimage', 'Preview', function () {
+      document.dispatchEvent(new CustomEvent('imagebatch:preview', { detail: img.url }));
+    }));
     actions.appendChild(actionButton('openinnewtab', 'Open', function () {
       window.open(img.url, '_blank');
     }));
@@ -478,8 +591,7 @@
       // same way the card's Convert action does. Without this the button
       // silently uses the last saved values instead of what the user just
       // typed.
-      captureDownloadOptionsFromMenu();
-      downloadSingleImage(img.url, img.index);
+      downloadCard(img);
     }));
     actions.appendChild(actionButton('convert', 'Convert', function () {
       convertAndDownloadSingle(img.url, card, img.index);
@@ -491,15 +603,46 @@
     // Clicking anywhere on the card toggles selection.
     card.addEventListener('click', function (e) {
       if (e.target === cb || e.target.closest('.imgActions')) return;
-      cb.checked = !cb.checked;
-      if (cb.checked) state.selectedUrls.add(img.url);
-      else state.selectedUrls.delete(img.url);
-      toggleClass(card, 'imgSelected', cb.checked);
-      updateSelectAllState();
-      sendSelectedImagesToTab();
+      setSelected(img, !cb.checked, e.shiftKey);
     });
 
     return card;
+  }
+
+  /** Short name for assistive technology: the alt text, else the file name. */
+  function describeImage(img) {
+    if (img.alt) return img.alt;
+    var name = img.url.indexOf('data:') === 0 ? '' : tryFilename(img.url);
+    return name || 'image ' + (img.index + 1);
+  }
+
+  /**
+   * Select or clear one image, or with Shift every card between it and the
+   * card toggled before.
+   */
+  function setSelected(img, selected, extendRange) {
+    var urls = state.visible.map(function (entry) { return entry.url; });
+    var to = urls.indexOf(img.url);
+    var from = extendRange ? urls.indexOf(state.lastToggledUrl) : -1;
+    if (from === -1) from = to;
+    state.visible.slice(Math.min(from, to), Math.max(from, to) + 1).forEach(function (entry) {
+      markImage(entry, selected);
+    });
+    state.lastToggledUrl = img.url;
+    updateSelectAllState();
+    sendSelectedImagesToTab();
+  }
+
+  function markImage(img, selected) {
+    if (selected) state.selectedUrls.add(img.url); else state.selectedUrls.delete(img.url);
+    var card = cardCache.get(img);
+    if (card) showSelection(card, selected);
+  }
+
+  function showSelection(card, selected) {
+    toggleClass(card, 'imgSelected', selected);
+    var checkbox = qs('.imgCheckbox', card);
+    if (checkbox) checkbox.checked = selected;
   }
 
   /** Create a small labelled action button. */
@@ -519,18 +662,49 @@
    * Probe the natural dimensions of an image by creating an off-screen Image.
    * Used as a fallback when the thumbnail <img> hasn't loaded yet.
    */
+  var probesRunning = 0;
+  var probesWaiting = [];
+
   function probeImageDimensions(img, card) {
     if (img.loaded || img.probing || img.failed) return;
     img.probing = true;
+    if (probesRunning >= PROBE_CONCURRENCY) { probesWaiting.push([img, card]); return; }
+    startProbe(img, card);
+  }
+
+  function probeNext() {
+    probesRunning--;
+    var next = probesWaiting.shift();
+    // Its card may have loaded the image in the meantime.
+    while (next && (next[0].loaded || next[0].failed)) next = probesWaiting.shift();
+    if (next) startProbe(next[0], next[1]);
+  }
+
+  /** Stop a broken image from being requested again. */
+  function markThumbFailed(thumb) {
+    thumb.classList.add('imgThumb--error');
+    thumb.removeAttribute('src');
+    thumb.setAttribute('data-error', '1');
+  }
+
+  function startProbe(img, card) {
+    probesRunning++;
     var probe = new Image();
     probe.onload = function () {
       img.loaded = true;
       img.w = probe.naturalWidth || 0;
       img.h = probe.naturalHeight || 0;
-      updateCardMeta(card, img);
+      updateCardMeta(card || cardCache.get(img), img);
       refreshDimensionFilters();
+      probeNext();
     };
-    probe.onerror = function () { img.probing = false; img.failed = true; };
+    probe.onerror = function () {
+      img.probing = false;
+      img.failed = true;
+      var shown = card || cardCache.get(img);
+      if (shown) markThumbFailed(qs('.imgThumb', shown));
+      probeNext();
+    };
     probe.src = img.url;
   }
 
@@ -544,7 +718,9 @@
     if (!meta) return;
     var ext = getExtensionFromUrl(img.url);
     var dim = (img.w && img.h) ? (img.w + 'x' + img.h) : '--';
-    meta.textContent = dim + ' - ' + (ext || '?');
+    var size = img.bytes == null ? '' : FilterTools.formatBytes(img.bytes);
+    meta.textContent = [dim, ext || '?', size, img.group, img.credentials ? 'Content Credentials' : '']
+      .filter(Boolean).join(' - ');
   }
 
   /** Extract the file extension (uppercased) from a URL string. */
@@ -576,7 +752,15 @@
   /** Apply the current filter state to the image list and return the sorted result. */
   function applyFiltersAndSort(images) {
     var f = state.filters;
+    var query = FilterTools.parseQuery(f.url);
+    var types = f.type.split(',');
+    var extra = Object.keys(state.extraFilters).map(function (name) { return state.extraFilters[name]; });
     var out = images.filter(function (img) {
+      if (!extra.every(function (accepts) { return accepts(img); })) return false;
+      if (f.hideIcons && img.loaded && Math.max(img.w, img.h) < ICON_MAX_SIZE) return false;
+      // Unknown sizes stay visible: a server may simply not report one.
+      if (f.minBytes > 0 && img.bytes != null && img.bytes < f.minBytes) return false;
+
       // Size filter.
       if (f.size === 'small' && img.loaded) {
         if (!(Math.max(img.w, img.h) < 200)) return false;
@@ -592,8 +776,7 @@
       // Type filter.
       if (f.type !== 'any') {
         var ext = getExtensionFromUrl(img.url);
-        if (f.type === 'JPG' && ext !== 'JPG' && ext !== 'JPEG') return false;
-        if (f.type !== 'JPG' && ext !== f.type) return false;
+        if (types.indexOf(ext === 'JPEG' ? 'JPG' : ext) === -1) return false;
       }
 
       // Layout filter.
@@ -610,11 +793,9 @@
 
       // URL filter.
       if (f.url) {
-        var lower = img.url.toLowerCase();
-        if (lower.indexOf(f.url.toLowerCase()) === -1) {
-          var fn = tryFilename(img.url).toLowerCase();
-          if (fn.indexOf(f.url.toLowerCase()) === -1) return false;
-        }
+        // The bytes of a data: URL would match almost any short word.
+        var address = img.url.indexOf('data:') === 0 ? img.url.slice(0, 40) : img.url;
+        if (!FilterTools.matchesQuery(query, [address, img.alt])) return false;
       }
       return true;
     });
@@ -626,6 +807,10 @@
         var pb = (b.w || 0) * (b.h || 0);
         return pb - pa;
       });
+    } else if (f.sort === 'bytes') {
+      out.sort(function (a, b) { return (b.bytes || 0) - (a.bytes || 0); });
+    } else if (f.sort === 'group') {
+      out.sort(function (a, b) { return (a.group || '\uffff').localeCompare(b.group || '\uffff'); });
     } else if (f.sort === 'index') {
       out.sort(function (a, b) { return a.index - b.index; });
     }
@@ -653,8 +838,13 @@
     menus.forEach(function (m) { m.classList.remove('--active'); });
     if (menu) {
       var host = menu.parentNode;
-      if (host && host.setAttribute) host.setAttribute('aria-expanded', 'false');
+      if (host && host.setAttribute) setExpanded(host, false);
     }
+  }
+
+  /** Menus open from a button inside their host; assistive technology reads its state there. */
+  function setExpanded(host, open) {
+    (qs('.menu-trigger', host) || host).setAttribute('aria-expanded', String(open));
   }
 
   /** Wire up all filter dropdowns and the URL input. */
@@ -712,8 +902,8 @@
       });
     });
 
-    // Type dropdown.
-    wireDropdownMenu('Filter by type', 'typeconf', 'type');
+    // Type dropdown (Ctrl/Cmd-click combines types).
+    wireDropdownMenu('Filter by type', 'typeconf', 'type', true);
 
     // Layout dropdown.
     wireDropdownMenu('Filter by layout', 'layoutconf', 'layout');
@@ -758,19 +948,27 @@
    * and set state.filters[key] when clicked.  Finds the menu host by its
    * aria-label attribute value.
    */
-  function wireDropdownMenu(ariaLabel, attrName, filterKey) {
+  function wireDropdownMenu(ariaLabel, attrName, filterKey, allowMany) {
     var host = document.querySelector('[aria-label="' + ariaLabel + '"]');
     if (!host) return;
     var menu = qs('.selectMenu', host);
     if (!menu) return;
     qsa('[' + attrName + ']', menu).forEach(function (item) {
-      item.addEventListener('click', function () {
+      item.addEventListener('click', function (e) {
+        var value = item.getAttribute(attrName);
+        var combine = allowMany && value !== 'any' && (e.ctrlKey || e.metaKey);
+        var current = state.filters[filterKey].split(',').filter(function (v) { return v !== 'any'; });
+        var next = [value];
+        if (combine) {
+          next = current.indexOf(value) === -1 ? current.concat(value)
+            : current.filter(function (v) { return v !== value; });
+        }
+        state.filters[filterKey] = next.join(',') || 'any';
+        var chosen = state.filters[filterKey].split(',');
         qsa('[' + attrName + ']', menu).forEach(function (o) {
-          o.classList.remove('selected');
+          o.classList.toggle('selected', chosen.indexOf(o.getAttribute(attrName)) !== -1);
         });
-        item.classList.add('selected');
-        state.filters[filterKey] = item.getAttribute(attrName);
-        closeFilterMenus(menu);
+        if (!combine) closeFilterMenus(menu);
         renderImages();
         showClearFilters();
       });
@@ -782,7 +980,8 @@
     var f = state.filters;
     var active = f.size !== 'any' || f.type !== 'any' ||
       f.layout !== 'any' || f.url !== '' || f.sort !== 'pixels' ||
-      f.minWidth > 0 || f.minHeight > 0;
+      f.minWidth > 0 || f.minHeight > 0 || f.minBytes > 0 || f.hideIcons ||
+      Object.keys(state.extraFilters).length > 0;
     var clearBtn = qs('.clearFilters');
     if (clearBtn) clearBtn.style.display = active ? '' : 'none';
   }
@@ -791,8 +990,12 @@
   function clearFilters() {
     state.filters = {
       size: 'any', minWidth: 0, minHeight: 0,
-      type: 'any', layout: 'any', url: '', sort: 'pixels'
+      type: 'any', layout: 'any', url: '', sort: 'pixels', minBytes: 0, hideIcons: false
     };
+    state.extraFilters = {};
+    document.dispatchEvent(new CustomEvent('imagebatch:filterscleared'));
+    setVal('minkbinput', 0);
+    setChecked('hideicons', false);
     // Reset the DOM to match.
     qsa('[sizeconf]').forEach(function (o) {
       o.classList.toggle('selected', o.getAttribute('sizeconf') === 'any');
@@ -827,20 +1030,10 @@
 
   /** Toggle selection on every visible (non-excluded) image card. */
   function toggleSelectAll() {
-    var cards = qsa('.imgContainer:not(.excluded)');
-    if (!cards.length) return;
-    // If any visible card is unselected, select all; otherwise deselect all.
-    var anyUnselected = cards.some(function (c) {
-      return !c.classList.contains('imgSelected');
-    });
-    cards.forEach(function (c) {
-      var url = c.getAttribute('imgsrc');
-      if (anyUnselected) state.selectedUrls.add(url);
-      else state.selectedUrls.delete(url);
-      toggleClass(c, 'imgSelected', anyUnselected);
-      var cb = qs('.imgCheckbox', c);
-      if (cb) cb.checked = anyUnselected;
-    });
+    if (!state.visible.length) return;
+    // If any visible image is unselected, select all; otherwise deselect all.
+    var anyUnselected = state.visible.some(function (img) { return !state.selectedUrls.has(img.url); });
+    state.visible.forEach(function (img) { markImage(img, anyUnselected); });
     // "Deselect all" also clears the images a filter currently hides, so the
     // next download does not resurrect them.
     if (!anyUnselected) state.selectedUrls.clear();
@@ -852,9 +1045,8 @@
   function updateSelectAllState(forceSelected) {
     var btn = byId('selectalla');
     if (!btn) return;
-    var cards = qsa('.imgContainer:not(.excluded)');
-    var selected = qsa('.imgContainer.imgSelected:not(.excluded)');
-    var allSelected = cards.length > 0 && selected.length === cards.length;
+    var allSelected = state.visible.length > 0 &&
+      state.visible.every(function (img) { return state.selectedUrls.has(img.url); });
     if (typeof forceSelected === 'boolean') allSelected = forceSelected;
     btn.classList.toggle('--active', allSelected);
     btn.setAttribute('aria-pressed', allSelected ? 'true' : 'false');
@@ -870,12 +1062,11 @@
    */
   function sendSelectedImagesToTab() {
     if (state.tabId < 0) return;
-    var selected = qsa('.imgContainer.imgSelected:not(.excluded)');
     var urls = [];
     var aliases = [];
+    var selected = state.visible.filter(function (img) { return state.selectedUrls.has(img.url); });
     for (var i = 0; i < selected.length; i++) {
-      var u = selected[i].getAttribute('imgsrc');
-      if (!u) continue;
+      var u = selected[i].url;
       urls.push(u);
       // When the grid shows a full-resolution URL the page still renders the
       // original one; send it along so the highlight matches.
@@ -899,15 +1090,19 @@
   function wireDownloadMenu() {
     var btn = byId('downloadButton');
     var menu = byId('downloadMenu');
+    var toggle = byId('downloadToggle') || btn;
     if (btn && menu) {
       btn.addEventListener('click', function (event) {
         if (menu.contains(event.target)) return;
         var open = menu.style.display === 'block';
-        if (open) { hide(menu); btn.setAttribute('aria-expanded', 'false'); }
-        else { show(menu); btn.setAttribute('aria-expanded', 'true'); }
+        if (open) hide(menu); else show(menu);
+        toggle.setAttribute('aria-expanded', String(!open));
       });
-      btn.addEventListener('keydown', function (e) {
-        if (e.target === btn && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); btn.click(); }
+      menu.addEventListener('keydown', function (e) {
+        if (e.key !== 'Escape') return;
+        hide(menu);
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.focus();
       });
     }
 
@@ -936,6 +1131,16 @@
     state.downloadOptions.convertFrom = convFrom ? convFrom.value : '';
     state.downloadOptions.convertTo = convTo ? convTo.value : 'jpeg';
     state.downloadOptions.downloadAsZip = !!(zip && zip.checked);
+    var quality = byId('quality');
+    var maxSize = byId('maxSize');
+    var skip = byId('skipDownloaded');
+    state.downloadOptions.quality = (quality && intOrZero(quality.value)) || DEFAULT_QUALITY;
+    state.downloadOptions.maxSize = maxSize ? intOrZero(maxSize.value) : 0;
+    state.downloadOptions.skipDownloaded = !!(skip && skip.checked);
+    var metadata = byId('metadata');
+    var saveTo = byId('saveTo');
+    state.downloadOptions.metadata = metadata && metadata.value === 'remove' ? 'remove' : 'keep';
+    state.downloadOptions.saveTo = saveTo && saveTo.value === 'folder' ? 'folder' : 'downloads';
   }
 
   /** Persist the current download options to chrome.storage.local. */
@@ -948,6 +1153,11 @@
     obj[STORAGE_KEYS.CONVERT_FROM] = o.convertFrom;
     obj[STORAGE_KEYS.CONVERT_TO] = o.convertTo;
     obj[STORAGE_KEYS.DOWNLOAD_AS_ZIP] = o.downloadAsZip;
+    obj[STORAGE_KEYS.QUALITY] = o.quality;
+    obj[STORAGE_KEYS.MAX_SIZE] = o.maxSize;
+    obj[STORAGE_KEYS.SKIP_DOWNLOADED] = o.skipDownloaded;
+    obj[STORAGE_KEYS.METADATA] = o.metadata;
+    obj[STORAGE_KEYS.SAVE_TO] = o.saveTo;
     // The "Specify Download Options" flag belongs to the Preferences dialog
     // alone. Writing it here would silently switch the preference on or off
     // whenever the download menu is used.
@@ -982,11 +1192,19 @@
     var doNotBother = state._prefDoNotBother;
     if (urls.length > MANY_FILES_THRESHOLD && !doNotBother) {
       showManyFilesDialog(urls.length, function () {
-        runDownloads(urls);
+        checkThenDownload(urls);
       });
     } else {
-      runDownloads(urls);
+      checkThenDownload(urls);
     }
+  }
+
+  /** Questions that must be settled first: site access, folder, Content Credentials. */
+  function checkThenDownload(urls) {
+    if (!globalThis.DownloadChecks) return runDownloads(urls);
+    return DownloadChecks.run(urls, state.downloadOptions).then(function (answer) {
+      if (answer) return runDownloads(urls, answer.keepOriginals);
+    }).catch(function (error) { showDownloadError(error.message || 'Could not start the download.'); });
   }
 
   /**
@@ -1003,38 +1221,111 @@
     });
     if (selectedUrls.length) return selectedUrls;
 
-    var nodes = qsa('.imgContainer:not(.excluded)');
-    var urls = [];
-    nodes.forEach(function (n) {
-      var u = n.getAttribute('imgsrc');
-      if (u) urls.push(u);
-    });
-    return urls;
+    return state.visible.map(function (img) { return img.url; });
   }
 
   /** Actually download (or ZIP) the given list of image URLs. */
-  function runDownloads(urls) {
+  function runDownloads(urls, keepOriginals) {
+    keepOriginals = keepOriginals || new Set();
     sendDownloadOptionsToBackground();
 
     if (state.downloadOptions.downloadAsZip) {
-      downloadAsZip(urls);
-      return;
+      return downloadAsZip(urls, keepOriginals);
     }
 
-    var options = Object.assign({}, state.downloadOptions);
-    var convFrom = options.convertFrom;
-    var convTo = options.convertTo;
+    var options = Object.assign({}, state.downloadOptions, { incognito: state.tabIncognito });
+    return mapWithConcurrency(urls, ZIP_CONCURRENCY, function (url, index) {
+      if (keepOriginals.has(url)) return { url: url, index: index + 1, meta: imageMeta(url), keepOriginal: true };
+      return toQueueItem(url, index, options);
+    }).then(function (items) { return sendToQueue(items, options); });
+  }
 
-    urls.forEach(function (url, idx) {
-      if (shouldConvert(url, convFrom, convTo)) {
-        convertImage(url, convTo, function (dataUrl) {
-          if (dataUrl) downloadDataUrl(dataUrl, url, idx, options);
-          else downloadSingleImage(url, idx, options);
-        });
-      } else {
-        downloadSingleImage(url, idx, options);
-      }
+  /**
+   * Hand items to the worker's queue, in parts because Chrome limits the size
+   * of one message and embedded images can be large.
+   */
+  function sendToQueue(items, options) {
+    var parts = [[]];
+    var size = 0;
+    items.forEach(function (item) {
+      if (size + item.url.length > MAX_MESSAGE_CHARS && parts[parts.length - 1].length) { parts.push([]); size = 0; }
+      parts[parts.length - 1].push(item);
+      size += item.url.length;
     });
+    return parts.reduce(function (previous, part, i) {
+      return previous.then(function () { return sendQueuePart(part, options, i > 0); });
+    }, Promise.resolve()).catch(function (error) {
+      showDownloadError(error.message || 'Could not start the download.');
+    });
+  }
+
+  function sendQueuePart(items, options, continues) {
+    return new Promise(function (resolve, reject) {
+      chrome.runtime.sendMessage({ msg: 'queueAdd', items: items, options: options, continues: continues }, function (response) {
+        var error = chrome.runtime.lastError;
+        if (error || !response || !response.success) reject(new Error((error && error.message) || (response && response.error)));
+        else resolve();
+      });
+    });
+  }
+
+  /** A card's Download action: the original image, within the chosen size. */
+  function downloadCard(img) {
+    captureDownloadOptionsFromMenu();
+    var o = state.downloadOptions;
+    if (!o.maxSize && o.metadata !== 'remove' && o.saveTo !== 'folder' && hasKnownType(img.url)) { downloadSingleImage(img.url, img.index); return; }
+    queueOne(img.url, img.index, '');
+  }
+
+  /** Whether a file name with an extension can be made without contacting the server. */
+  function hasKnownType(url) {
+    return url.indexOf('data:') === 0 || /\.(?:jpe?g|png|gif|webp|avif|svg|bmp|ico|tiff?|jfif|heic|heif|jxl)$/i.test(url.split(/[?#]/)[0]) ||
+      /[?&](?:format|fm|ext|f)=(?:jpe?g|pjpg|png|webp|gif|avif)(?:&|#|$)/i.test(url);
+  }
+
+  /** Send a single image through the queue, after the same checks as a batch. */
+  function queueOne(url, index, format) {
+    var options = Object.assign({}, state.downloadOptions, { incognito: state.tabIncognito });
+    var checked = globalThis.DownloadChecks
+      ? DownloadChecks.run([url], Object.assign({}, options, format ? { convertFrom: 'ALL', convertTo: format } : { convertFrom: '' }))
+      : Promise.resolve({ keepOriginals: new Set() });
+    return checked.then(function (answer) {
+      if (!answer) return;
+      var item = { url: url, index: index + 1, meta: imageMeta(url), format: format, keepOriginal: answer.keepOriginals.has(url) };
+      return sendToQueue([item], options);
+    }).catch(function (error) { showDownloadError(error.message || 'Could not start the download.'); });
+  }
+
+  /**
+   * Describe one image for the worker's queue. The worker converts images
+   * itself, except SVG, which only a document can rasterise.
+   */
+  function toQueueItem(url, index, options) {
+    var item = { url: url, index: index + 1, meta: imageMeta(url), format: '' };
+    if (!shouldConvert(url, options.convertFrom, options.convertTo)) return item;
+    if (getExtensionFromUrl(url) !== 'SVG') return Object.assign(item, { format: options.convertTo });
+    return new Promise(function (resolve) {
+      var isBundled = isBundledFormat(options.convertTo);
+      convertImage(url, isBundled ? 'png' : options.convertTo, function (dataUrl) {
+        resolve(dataUrl ? Object.assign(item, {
+          format: isBundled ? options.convertTo : '',
+          url: dataUrl, sourceUrl: url.indexOf('data:') === 0 ? undefined : url
+        }) : item);
+      });
+    });
+  }
+
+  /** Formats a canvas cannot write; codecs.js does. */
+  function isBundledFormat(format) { return format === 'avif' || format === 'jxl'; }
+
+  /** Page and image details used by the {title}, {alt}, {width} and {height} tokens. */
+  function imageMeta(url) {
+    var img = state.allImages.find(function (entry) { return entry.url === url; });
+    if (!img) return { title: state.tabTitle };
+    return {
+      title: img.pageTitle || state.tabTitle, alt: img.alt, width: img.w, height: img.h,
+      ainame: img.aiName, group: img.group
+    };
   }
 
   /** Decide whether a given image URL should be converted. */
@@ -1053,7 +1344,7 @@
 
   function requestImageDownload(url, sourceUrl, index, options) {
     chrome.runtime.sendMessage({
-      msg: 'downloadImage', url: url, sourceUrl: sourceUrl, index: (index || 0) + 1,
+      msg: 'downloadImage', url: url, sourceUrl: sourceUrl, index: (index || 0) + 1, meta: imageMeta(sourceUrl),
       downloadOptions: Object.assign({}, options || state.downloadOptions)
     }, function (response) {
       var error = chrome.runtime.lastError;
@@ -1068,8 +1359,11 @@
     if (!container) {
       container = document.createElement('div');
       container.id = 'toastContainer';
-      document.body.appendChild(container);
+      document.addEventListener('close', function () { document.body.appendChild(container); }, true);
     }
+    // An open dialog covers everything outside of it, messages included.
+    var host = qs('dialog[open]') || document.body;
+    if (container.parentNode !== host) host.appendChild(container);
     var toast = document.createElement('div');
     toast.className = 'toast';
     toast.setAttribute('role', 'alert');
@@ -1094,17 +1388,20 @@
     img.onload = function () {
       try {
         var canvas = document.createElement('canvas');
-        canvas.width = img.naturalWidth || img.width;
-        canvas.height = img.naturalHeight || img.height;
+        var width = img.naturalWidth || img.width;
+        var height = img.naturalHeight || img.height;
+        var size = ImageProcess.computeTargetSize(width, height, state.downloadOptions.maxSize);
+        canvas.width = size.width;
+        canvas.height = size.height;
         var ctx = canvas.getContext('2d');
         // JPEG has no alpha channel: transparent pixels would otherwise turn black.
         if (targetFormat === 'jpeg') {
           ctx.fillStyle = '#ffffff';
           ctx.fillRect(0, 0, canvas.width, canvas.height);
         }
-        ctx.drawImage(img, 0, 0);
+        ctx.drawImage(img, 0, 0, size.width, size.height);
         var mime = 'image/' + targetFormat;
-        var dataUrl = canvas.toDataURL(mime, 0.92);
+        var dataUrl = canvas.toDataURL(mime, ImageProcess.normalizeQuality(state.downloadOptions.quality));
         finish(dataUrl.indexOf('data:' + mime + ';') === 0 ? dataUrl : null);
       } catch (e) {
         // Canvas tainted (CORS) — fall back to raw download.
@@ -1148,66 +1445,21 @@
     captureDownloadOptionsFromMenu();
     var options = Object.assign({}, state.downloadOptions);
     var convTo = options.convertTo || 'jpeg';
+    if (getExtensionFromUrl(url) !== 'SVG') { queueOne(url, index, convTo); return; }
+    if (isBundledFormat(convTo)) convTo = 'png';
     convertImage(url, convTo, function (dataUrl) {
       if (dataUrl) downloadDataUrl(dataUrl, url, index, options);
       else downloadSingleImage(url, index, options);
     });
   }
 
-  /**
-   * Build a ZIP archive from the given URLs and trigger a single download.
-   * Dynamically loads 733.js (which defines globalThis.JSZip) if needed.
-   */
-  var zipLibraryPromise = null;
-
-  // The vendored file is a webpack chunk, not a standalone UMD script.
-  function getZipConstructor() {
-    if (typeof globalThis.JSZip === 'function') return globalThis.JSZip;
-    var chunks = globalThis.webpackChunkimgdl || [];
-    for (var i = 0; i < chunks.length; i++) {
-      var factory = chunks[i] && chunks[i][1] && chunks[i][1][733];
-      if (typeof factory !== 'function') continue;
-      var module = { exports: {} };
-      factory(module, module.exports, { g: globalThis });
-      if (typeof module.exports === 'function') {
-        globalThis.JSZip = module.exports; return module.exports;
-      }
-    }
-    return null;
-  }
-
-  function loadZipLibrary() {
-    var Zip = getZipConstructor();
-    if (Zip) return Promise.resolve(Zip);
-    if (zipLibraryPromise) return zipLibraryPromise;
-    zipLibraryPromise = new Promise(function (resolve, reject) {
-      var script = document.createElement('script');
-      var timeout = setTimeout(function () { fail('ZIP library loading timed out.'); }, 10000);
-      function fail(message) {
-        clearTimeout(timeout); script.remove(); reject(new Error(message));
-      }
-      script.src = '733.js'; script.async = true;
-      script.onload = function () {
-        clearTimeout(timeout);
-        try {
-          var Zip = getZipConstructor();
-          if (!Zip) { fail('ZIP library is unavailable.'); return; }
-          resolve(Zip);
-        } catch (error) { fail(error.message || 'Could not initialize the ZIP library.'); }
-      };
-      script.onerror = function () { fail('Could not load the ZIP library.'); };
-      document.head.appendChild(script);
-    }).catch(function (error) { zipLibraryPromise = null; throw error; });
-    return zipLibraryPromise;
-  }
-
   function blobFromUrl(url) {
     return new Promise(function (resolve) { fetchAsBlob(url, resolve); });
   }
 
-  function getZipEntry(url, index, options) {
+  function getZipEntry(url, index, options, keepOriginal) {
     return new Promise(function (resolve) {
-      function finish(blob, converted) {
+      function finish(blob, converted, note) {
         if (!blob) { resolve(null); return; }
         var ext = defaultExt(url);
         if (converted) ext = options.convertTo === 'jpeg' ? 'jpg' : options.convertTo;
@@ -1224,7 +1476,8 @@
         original = original.replace(/\.[^.]+$/, '');
         var filename;
         if (options.saveFileAs === 'CUSTOM_NAME') {
-          filename = applyFilenameTokens(options.saveFileName, { name: original, ext: ext, index: index + 1, url: url });
+          filename = applyFilenameTokens(options.saveFileName,
+            Object.assign({}, imageMeta(url), { name: original, ext: ext, index: index + 1, url: url }));
         } else if (options.saveFileAs === 'ORIGINAL_FILE_NAME') filename = original + '.' + ext;
         else filename = 'imgi_' + (index + 1) + '_' + original + '.' + ext;
         // "basedonurl" groups the entries per domain inside the archive. A
@@ -1236,14 +1489,31 @@
         }
         filename = sanitizeFilename(filename);
         if (folder) filename = sanitizeFilename(folder) + '/' + filename;
-        resolve({ filename: filename, blob: blob });
+        resolve({ filename: filename, blob: blob, note: note || '' });
       }
-      function fetchOriginal() { blobFromUrl(url).then(function (blob) { finish(blob, false); }); }
-      if (shouldConvert(url, options.convertFrom, options.convertTo)) {
-        convertImage(url, options.convertTo, function (dataUrl) {
-          if (dataUrl) finish(dataUrlToBlob(dataUrl), true); else fetchOriginal();
+      function fetchOriginal() {
+        blobFromUrl(url).then(function (blob) {
+          if (!blob || keepOriginal) { finish(blob, false); return; }
+          process(blob, '');
         });
-      } else fetchOriginal();
+      }
+      function process(blob, format) {
+        var wanted = { format: format, maxSize: options.maxSize, quality: options.quality, metadata: options.metadata };
+        ImageProcess.processImage(blob, wanted)
+          .then(function (output) { finish(output.blob, !!format, output.note); }, function (error) {
+            finish(blob, false, 'Saved unchanged: ' + error.message);
+          });
+      }
+      if (keepOriginal || !shouldConvert(url, options.convertFrom, options.convertTo)) { fetchOriginal(); return; }
+      if (getExtensionFromUrl(url) !== 'SVG') {
+        blobFromUrl(url).then(function (blob) { if (blob) process(blob, options.convertTo); else finish(null); });
+        return;
+      }
+      convertImage(url, isBundledFormat(options.convertTo) ? 'png' : options.convertTo, function (dataUrl) {
+        if (!dataUrl) fetchOriginal();
+        else if (isBundledFormat(options.convertTo)) process(dataUrlToBlob(dataUrl), options.convertTo);
+        else finish(dataUrlToBlob(dataUrl), true);
+      });
     });
   }
 
@@ -1276,7 +1546,7 @@
   function zipArchiveName(options) {
     var base = 'images';
     if (options.saveFileAs === 'CUSTOM_NAME' && options.saveFileName) {
-      base = applyFilenameTokens(options.saveFileName, { name: 'images', ext: 'zip', index: 1, url: '' });
+      base = applyFilenameTokens(options.saveFileName, { name: 'images', ext: 'zip', index: 1, url: '', title: state.tabTitle });
       base = base.replace(/\.zip$/i, '');
     }
     base = sanitizeFilename(base) || 'images';
@@ -1287,32 +1557,55 @@
     return base + '.zip';
   }
 
-  function downloadAsZip(urls) {
+  function downloadAsZip(urls, keepOriginals) {
     if (!urls.length) return Promise.resolve();
     var options = Object.assign({}, state.downloadOptions);
-    return loadZipLibrary().then(function (Zip) {
-      return mapWithConcurrency(urls, ZIP_CONCURRENCY, function (url, index) { return getZipEntry(url, index, options); }).then(function (entries) {
-        var zip = new Zip(), failed = 0, used = Object.create(null);
-        entries.forEach(function (entry) {
-          if (!entry) { failed++; return; }
-          var filename = entry.filename;
-          var dot = filename.lastIndexOf('.'), base = dot < 0 ? filename : filename.slice(0, dot), ext = dot < 0 ? '' : filename.slice(dot);
-          var duplicate = 1;
-          while (used[filename]) filename = base + ' (' + (++duplicate) + ')' + ext;
-          used[filename] = true; zip.file(filename, entry.blob);
-        });
-        if (failed === entries.length) throw new Error('No images could be fetched. ZIP was not created.');
-        if (failed) showDownloadError(failed + ' image(s) could not be fetched and were omitted from the ZIP.');
-        return zip.generateAsync({ type: 'blob' });
-      });
-    }).then(function (blob) {
-      var url = URL.createObjectURL(blob);
-      var zipName = zipArchiveName(options);
-      chrome.downloads.download({ url: url, filename: zipName, conflictAction: 'uniquify' }, function () {
-        if (chrome.runtime.lastError) showDownloadError(chrome.runtime.lastError.message);
-        setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
-      });
+    return saveArchive(urls, zipArchiveName(options), function (url, index) {
+      return getZipEntry(url, index, options, !!keepOriginals && keepOriginals.has(url));
     }).catch(function (error) { showDownloadError(error.message || 'ZIP download failed.'); });
+  }
+
+  /**
+   * Write a ZIP while its images are still being fetched. Only a few images
+   * are held at a time; the browser keeps the growing archive on disk.
+   * @param {Array} items
+   * @param {string} name
+   * @param {function(*, number): Promise<?{filename: string, blob: Blob}>} getEntry
+   */
+  function saveArchive(items, name, getEntry) {
+    var failed = 0;
+    var notes = [];
+    async function* entries() {
+      var running = [];
+      for (var i = 0; i < items.length || running.length;) {
+        while (i < items.length && running.length < ZIP_CONCURRENCY) { running.push(getEntry(items[i], i).catch(function () { return null; })); i++; }
+        var entry = await running.shift();
+        if (entry && entry.note) notes.push(entry.note);
+        if (entry) yield { name: entry.filename, blob: entry.blob };
+        else failed++;
+        // Never leave an archive without a single image.
+        if (failed === items.length) throw new Error('No images could be fetched. ZIP was not created.');
+      }
+    }
+    return saveStream(ZipWriter.zipStream(entries()), name, /\.cbz$/.test(name) ? CBZ_TYPE : 'application/zip').then(function () {
+      if (failed) showDownloadError(failed + ' image(s) could not be fetched and were omitted from the ZIP.');
+      if (notes.length) showDownloadError(notes.length + ' image(s) in the ZIP were not changed. ' + Array.from(new Set(notes)).slice(0, 2).join(' '));
+    });
+  }
+
+  /** Save a generated file in the chosen folder, or in Downloads. */
+  function saveStream(stream, name, type) {
+    var wantsFolder = state.downloadOptions.saveTo === 'folder' && globalThis.SaveFolder;
+    return Promise.resolve(wantsFolder ? SaveFolder.open() : null).then(function (folder) {
+      if (folder) return SaveFolder.write(folder, name, stream);
+      return new Response(stream, { headers: { 'content-type': type } }).blob().then(function (blob) {
+        var url = URL.createObjectURL(blob);
+        chrome.downloads.download({ url: url, filename: name, conflictAction: 'uniquify' }, function () {
+          if (chrome.runtime.lastError) showDownloadError(chrome.runtime.lastError.message);
+          setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+        });
+      });
+    });
   }
 
   /** Fetch successful responses only; an error document is never an image entry. */
@@ -1334,8 +1627,20 @@
     return 'jpg';
   }
 
-  /** Reverse image search via Google Images. */
+  /**
+   * Reverse image search via Google Images. This is the only feature that
+   * sends an image address to a third party, so the user agrees to it first.
+   */
   function reverseImageSearch(url) {
+    if (url.indexOf('data:') === 0) {
+      showDownloadError('Google can only search images that have a web address.');
+      return;
+    }
+    var request = new CustomEvent('imagebatch:search', { cancelable: true, detail: function () { openImageSearch(url); } });
+    if (document.dispatchEvent(request)) openImageSearch(url);
+  }
+
+  function openImageSearch(url) {
     var searchUrl = 'https://www.google.com/searchbyimage?sbisrc=cr_1&image_url=' +
       encodeURIComponent(url);
     window.open(searchUrl, '_blank');
@@ -1396,7 +1701,7 @@
         if (!Array.isArray(urls) || !urls.length) return;
         try { chrome.storage.session.remove(PENDING_BATCH_KEY); } catch (e) { /* ignore */ }
         showManyFilesDialog(urls.length, function () {
-          runDownloads(urls);
+          checkThenDownload(urls);
         });
       });
     } catch (e) { /* session storage unavailable */ }
@@ -1462,6 +1767,11 @@
     state.downloadOptions.convertFrom = cfg[STORAGE_KEYS.CONVERT_FROM] || '';
     state.downloadOptions.convertTo = cfg[STORAGE_KEYS.CONVERT_TO] || 'jpeg';
     state.downloadOptions.downloadAsZip = !!cfg[STORAGE_KEYS.DOWNLOAD_AS_ZIP];
+    state.downloadOptions.quality = intOrZero(cfg[STORAGE_KEYS.QUALITY]) || DEFAULT_QUALITY;
+    state.downloadOptions.maxSize = intOrZero(cfg[STORAGE_KEYS.MAX_SIZE]);
+    state.downloadOptions.skipDownloaded = !!cfg[STORAGE_KEYS.SKIP_DOWNLOADED];
+    state.downloadOptions.metadata = cfg[STORAGE_KEYS.METADATA] === 'remove' ? 'remove' : 'keep';
+    state.downloadOptions.saveTo = cfg[STORAGE_KEYS.SAVE_TO] === 'folder' ? 'folder' : 'downloads';
 
     populateDownloadControls();
     var enabled = cfg[STORAGE_KEYS.DOWNLOAD_OPTIONS_ENABLED];
@@ -1494,6 +1804,12 @@
       setVal(entry[0], entry[2]); setVal(entry[1], entry[2]);
     });
     setChecked('downloadAsZip', o.downloadAsZip);
+    setVal('quality', o.quality);
+    setVal('maxSize', String(o.maxSize));
+    setChecked('skipDownloaded', o.skipDownloaded);
+    setVal('metadata', o.metadata);
+    setVal('saveTo', o.saveTo);
+    document.dispatchEvent(new CustomEvent('imagebatch:options'));
   }
 
   function toggleDownloadPreferences() {
@@ -1719,7 +2035,7 @@
       getActiveTab(function (tab) {
         if (!tab || tab.windowId !== state.tabWindowId) return;
         if (state.port && state.port.disconnect) state.port.disconnect();
-        state.tabId = tab.id; state.tabUrl = tab.url || '';
+        state.tabId = tab.id; state.tabUrl = tab.url || ''; state.tabTitle = tab.title || '';
         state.isScraping = false; state.scrapeId++; state.capturePending = false;
         connectPort(); startScraping();
       });
@@ -1822,7 +2138,10 @@
   /** Add a screenshot data: URL as a new card in the grid. */
   function addScreenshotCard(dataUrl) {
     var idx = state.allImages.length;
-    var img = { url: dataUrl, index: idx, w: 0, h: 0, loaded: false };
+    var img = {
+      url: dataUrl, original: dataUrl, alt: '', pageTitle: state.tabTitle, pageUrl: state.tabUrl,
+      index: idx, w: 0, h: 0, loaded: false
+    };
     state.allImages.push(img);
     renderImages();
     probeImageDimensions(img, null);
@@ -1842,12 +2161,12 @@
         var open = menu.classList.contains('--active');
         qsa('.filters .selectMenu').forEach(function (m) { m.classList.remove('--active'); });
         menu.classList.toggle('--active', !open);
-        host.setAttribute('aria-expanded', String(!open));
+        setExpanded(host, !open);
       });
       document.addEventListener('click', function (e) {
         if (!host.contains(e.target)) {
           menu.classList.remove('--active');
-          host.setAttribute('aria-expanded', 'false');
+          setExpanded(host, false);
         }
       });
     });
@@ -1862,10 +2181,51 @@
       if (menu.style.display === 'block' &&
           !menu.contains(e.target) && !btn.contains(e.target)) {
         hide(menu);
-        btn.setAttribute('aria-expanded', 'false');
+        (byId('downloadToggle') || btn).setAttribute('aria-expanded', 'false');
       }
     });
   }
+
+  /** What popup-features.js and its companions may use. */
+  globalThis.ImageBatch = {
+    state: state,
+    addImages: addImages,
+    renderImages: renderImages,
+    refreshImages: refreshDimensionFilters,
+    showClearFilters: showClearFilters,
+    getUrls: getSelectedOrAllUrls,
+    getVisible: function () { return state.visible.slice(); },
+    setFilter: function (name, accepts) {
+      var others = Object.assign({}, state.extraFilters);
+      delete others[name];
+      state.extraFilters = accepts ? Object.assign(others, { [name]: accepts }) : others;
+      renderImages();
+      showClearFilters();
+    },
+    rescan: startScraping,
+    hasKnownType: hasKnownType,
+    saveArchive: saveArchive,
+    saveStream: saveStream,
+    setExpanded: setExpanded,
+    getExtension: getExtensionFromUrl,
+    describeImage: describeImage,
+    setSelected: setSelected,
+    selectOnly: function (urls) {
+      state.selectedUrls.clear();
+      urls.forEach(function (url) { state.selectedUrls.add(url); });
+      renderImages();
+    },
+    downloadImage: downloadCard,
+    captureOptions: function () { captureDownloadOptionsFromMenu(); return Object.assign({}, state.downloadOptions); },
+    applyOptions: function (options) {
+      state.downloadOptions = Object.assign({}, state.downloadOptions, options);
+      populateDownloadControls();
+    },
+    fetchBlob: blobFromUrl,
+    mapWithConcurrency: mapWithConcurrency,
+    imageMeta: imageMeta,
+    showMessage: showDownloadError
+  };
 
   // ---------------------------------------------------------------------------
   // Boot

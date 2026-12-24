@@ -15,6 +15,8 @@
     <link rel="stylesheet" type="text/css" href="external/jquery-ui.min.css">
 
     <link rel="stylesheet" type="text/css" href="popup.css">
+    <link rel="stylesheet" type="text/css" href="popup-features.css">
+    <script src="theme.js"></script>
 </head>
 
 <body>
@@ -39,23 +41,23 @@
                             </div>
                         </div>
                         <button messagesKey="stopImageSearchLabel" id="stopImageSearch" class="downloadButton --small" style="display:none;" aria-label="Stop image search">Stop image search</button>
-                        <div id="downloadButton" class="download-button" role="button" tabindex="0" aria-label="Download menu" aria-haspopup="true" aria-expanded="false" aria-controls="downloadMenu">
-                            <div class="download-button__content">
-                                <div class="download-button__left-part">
+                        <div id="downloadButton" class="download-button">
+                            <button type="button" id="downloadToggle" class="download-button__content" aria-label="Download menu" aria-haspopup="true" aria-expanded="false" aria-controls="downloadMenu">
+                                <span class="download-button__left-part">
                                     <svg class="download-button__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                         <path d="M12 3v13"/>
                                         <path d="M17 11l-5 5-5-5"/>
                                         <path d="M21 16v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                                     </svg>
                                     <label><!--will populate in popup.js--></label>
-                                </div>
-                                <div class="download-button__right-part">
+                                </span>
+                                <span class="download-button__right-part">
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                         <path d="M6 9l6 6 6-6"/>
                                     </svg>
-                                </div>
-                            </div>
-                            <div class="download-button__menu selectMenu" id="downloadMenu">
+                                </span>
+                            </button>
+                            <div class="download-button__menu selectMenu" id="downloadMenu" role="group" aria-label="Download options">
                                 <div class="input-group">
                                     <div class="input-group__label">Subfolder Name:</div>
                                     <div class="input-group__form">
@@ -81,12 +83,13 @@
                                             <input type="text" id="saveFileName" autocomplete="off" placeholder="e.g. vacation_photo…" aria-label="Custom File Name">
                                             <div class="tooltip" role="tooltip">
                                                 <p>Choose a new name for the saved images. Can't be empty.</p>
-                                                <p messagesKey="filenameTokensHint" class="localizedSpan">Tokens: {name} {index} {index:3} {ext} {domain} {date} {time} {year} {month} {day} {timestamp}</p>
+                                                <p messagesKey="filenameTokensHint" class="localizedSpan">Tokens: {name} {index} {index:3} {ext} {domain} {date} {time} {year} {month} {day} {timestamp} {title} {alt} {width} {height} {hash}</p>
                                             </div>
                                         </span>
                                         <span class="tip__system-name --margin-top-2">
                                             System name is automatically generated: imgi_{number}_{name}.{format}
                                         </span>
+                                        <span class="filename-preview" id="filenamePreview"></span>
                                     </div>
                                 </div>
                                 <div class="input-group">
@@ -104,16 +107,80 @@
                                       <option value="ICO">ICO</option>
                                       <option value="TIFF">TIFF</option>
                                       <option value="AVIF">AVIF</option>
+                                      <option value="JXL">JPEG XL</option>
+                                      <option value="HEIC">HEIC</option>
                                     </select>
                                     <span class="to-label">&nbsp;to&nbsp;</span>
                                     <select id="convertTo" aria-label="Convert to image format">
                                       <option value="jpeg">JPEG</option>
                                       <option value="png">PNG</option>
                                       <option value="webp">WEBP</option>
+                                      <option value="avif">AVIF</option>
+                                      <option value="jxl">JPEG XL</option>
                                     </select>
                                   </div>
                                 </div>
 
+                                <div class="input-group">
+                                  <label class="input-group__label" for="maxSize">Longest side</label>
+                                  <div class="input-group__form">
+                                    <select id="maxSize">
+                                      <option value="0">Original size</option>
+                                      <option value="3840">3840 px (4K)</option>
+                                      <option value="2048">2048 px (shop)</option>
+                                      <option value="1920">1920 px (HD)</option>
+                                      <option value="1080">1080 px (social)</option>
+                                      <option value="512">512 px (thumb)</option>
+                                    </select>
+                                  </div>
+                                </div>
+                                <div class="input-group" id="qualityRow">
+                                  <label class="input-group__label" for="quality">Quality</label>
+                                  <div class="input-group__form range-row --flex-direction-row">
+                                    <input type="range" id="quality" min="10" max="100" step="1" value="92">
+                                    <output id="qualityValue" for="quality">92%</output>
+                                  </div>
+                                </div>
+                                <div class="input-group">
+                                  <label class="input-group__label" for="metadata">Photo details</label>
+                                  <div class="input-group__form">
+                                    <select id="metadata" aria-describedby="metadataHint">
+                                      <option value="keep">Keep in the file</option>
+                                      <option value="remove">Remove</option>
+                                    </select>
+                                    <span class="filename-preview" id="metadataHint">Camera, date, place, creator and copyright.</span>
+                                  </div>
+                                </div>
+                                <div class="input-group" id="saveToRow">
+                                  <label class="input-group__label" for="saveTo">Save in</label>
+                                  <div class="input-group__form">
+                                    <select id="saveTo">
+                                      <option value="downloads">Downloads</option>
+                                      <option value="folder">A folder I choose</option>
+                                    </select>
+                                    <div class="preset-row" id="folderRow" hidden>
+                                      <span id="folderName" class="folder-name"></span>
+                                      <button type="button" class="text-button" id="folderChange">Choose…</button>
+                                    </div>
+                                  </div>
+                                </div>
+                                <div class="input-group">
+                                  <label class="input-group__label" for="presetSelect">Presets</label>
+                                  <div class="input-group__form">
+                                    <div class="preset-row">
+                                      <select id="presetSelect"></select>
+                                      <button type="button" class="text-button" id="presetDelete" disabled>Delete</button>
+                                    </div>
+                                    <div class="preset-row">
+                                      <input type="text" id="presetName" maxlength="40" autocomplete="off" placeholder="New preset name" aria-label="New preset name">
+                                      <button type="button" class="text-button" id="presetSave">Save</button>
+                                    </div>
+                                  </div>
+                                </div>
+                                <div class="checkbox-group">
+                                    <input type="checkbox" id="skipDownloaded">
+                                    <label for="skipDownloaded">Skip already downloaded</label>
+                                </div>
                                 <div class="checkbox-group">
                                     <input type="checkbox" name="downloadAsZip" id="downloadAsZip">
                                     <label for="downloadAsZip">Download as <b>.ZIP</b></label>
@@ -163,8 +230,8 @@
                 <tr id="toolsDiv">
                     <td colspan="2">
                         <div class="filters" style="width:100%;position: relative;box-sizing: border-box;">
-                            <div id="sizeTab" tabindex="0" role="button" aria-haspopup="listbox" aria-label="Filter by size">
-                                <span class="menuLabel">Size</span><svg class="iconChevron" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+                            <div id="sizeTab" role="group" aria-label="Filter by size">
+                                <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false"><span class="menuLabel">Size</span><svg class="iconChevron" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button>
                                 <div class="selectMenu sizeMenu">
                                     <div sizeconf="any" class="selected">Any</div>
                                     <div sizeconf="small">Small</div>
@@ -172,10 +239,12 @@
                                     <div sizeconf="large">Large</div>
                                     <div sizeconf="custom">At least <input type="number" value="0" id="minwidthinput" class="filterInput noSelect" aria-label="Minimum width">&times;<input type="number" value="0" id="minheightinput" class="filterInput noSelect" aria-label="Minimum height"></div>
                                     <div class="savesize" savesize="true">Save size selection</div>
+                                    <div class="menu-control menu-section">File at least <input type="number" value="0" min="0" id="minkbinput" class="filterInput" aria-label="Minimum file size in kilobytes"> KB</div>
+                                    <div class="menu-control"><input type="checkbox" id="hideicons"><label for="hideicons">Hide icons (under 64 px)</label></div>
                                 </div>
                             </div>
-                            <div tabindex="0" role="button" aria-haspopup="listbox" aria-label="Filter by type">
-                                <span class="menuLabel">Type</span><svg class="iconChevron" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+                            <div role="group" aria-label="Filter by type">
+                                <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false"><span class="menuLabel">Type</span><svg class="iconChevron" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button>
                                 <div class="selectMenu typeMenu">
                                     <div typeconf="any" class="selected">Any</div>
                                     <div typeconf="JPG">JPG</div>
@@ -187,38 +256,90 @@
                                     <div typeconf="ICO">ICO</div>
                                     <div typeconf="TIFF">TIFF</div>
                                     <div typeconf="AVIF">AVIF</div>
+                                    <div typeconf="JXL">JPEG XL</div>
+                                    <div typeconf="HEIC">HEIC</div>
+                                    <div class="menu-control menu-section menu-hint">Ctrl-click (⌘-click on Mac) to combine types.</div>
                                 </div>
                             </div>
-                            <div tabindex="0" role="button" aria-haspopup="listbox" aria-label="Filter by layout">
-                                <span class="menuLabel">Layout</span><svg class="iconChevron" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+                            <div role="group" aria-label="Filter by layout">
+                                <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false"><span class="menuLabel">Layout</span><svg class="iconChevron" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button>
                                 <div class="selectMenu layoutMenu">
                                     <div layoutconf="any" class="selected">Any</div>
                                     <div layoutconf="square">Square</div>
                                     <div layoutconf="wide">Wide</div>
                                     <div layoutconf="tall">Tall</div>
-                                </div>
-                            </div>
-                            <div tabindex="0" role="button" aria-haspopup="listbox" aria-label="Filter by URL">
-                                <span class="menuLabel">URL</span><svg class="iconChevron" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
-                                <div class="selectMenu">
-                                    <div style="padding-left:10px;">
-                                        <input type="search" id="filterbyurlinput" autocomplete="off" inputmode="search" placeholder="Filter by URL or name…" class="filterInput noSelect" />
+                                    <div class="menu-control menu-section">
+                                        <div class="menu-heading" id="colorHeading">Main colour</div>
+                                        <div class="swatches" role="group" aria-labelledby="colorHeading">
+                                            <button type="button" class="swatch swatch--red" data-color="red" aria-pressed="false" aria-label="Red" title="Red"></button>
+                                            <button type="button" class="swatch swatch--orange" data-color="orange" aria-pressed="false" aria-label="Orange" title="Orange"></button>
+                                            <button type="button" class="swatch swatch--yellow" data-color="yellow" aria-pressed="false" aria-label="Yellow" title="Yellow"></button>
+                                            <button type="button" class="swatch swatch--green" data-color="green" aria-pressed="false" aria-label="Green" title="Green"></button>
+                                            <button type="button" class="swatch swatch--teal" data-color="teal" aria-pressed="false" aria-label="Teal" title="Teal"></button>
+                                            <button type="button" class="swatch swatch--blue" data-color="blue" aria-pressed="false" aria-label="Blue" title="Blue"></button>
+                                            <button type="button" class="swatch swatch--purple" data-color="purple" aria-pressed="false" aria-label="Purple" title="Purple"></button>
+                                            <button type="button" class="swatch swatch--pink" data-color="pink" aria-pressed="false" aria-label="Pink" title="Pink"></button>
+                                            <button type="button" class="swatch swatch--brown" data-color="brown" aria-pressed="false" aria-label="Brown" title="Brown"></button>
+                                            <button type="button" class="swatch swatch--black" data-color="black" aria-pressed="false" aria-label="Black" title="Black"></button>
+                                            <button type="button" class="swatch swatch--grey" data-color="grey" aria-pressed="false" aria-label="Grey" title="Grey"></button>
+                                            <button type="button" class="swatch swatch--white" data-color="white" aria-pressed="false" aria-label="White" title="White"></button>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
-                            <div id="sortTab" tabindex="0" role="button" aria-haspopup="listbox" aria-label="Sort images" style="position: absolute;right: 1px;top: 12px;padding: 0px;margin-right: 0px;">
-                                <span class="menuLabel">
+                            <div role="group" aria-label="Filter by URL">
+                                <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false"><span class="menuLabel">URL</span><svg class="iconChevron" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button>
+                                <div class="selectMenu">
+                                    <div style="padding-left:10px;">
+                                        <input type="search" id="filterbyurlinput" autocomplete="off" inputmode="search" placeholder="Filter by URL or name…" class="filterInput noSelect" aria-label="Filter by URL, name or alt text" aria-describedby="queryHint" />
+                                    </div>
+                                    <div class="menu-control menu-hint" id="queryHint" data-hint="Use -word to exclude, or /pattern/i for a regular expression.">Use -word to exclude, or /pattern/i for a regular expression.</div>
+                                </div>
+                            </div>
+                            <div id="toolsMenuHost" role="group" aria-label="Tools">
+                                <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false"><span class="menuLabel">Tools</span><svg class="iconChevron" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button>
+                                <div class="selectMenu">
+                                    <div class="menu-heading">Find more</div>
+                                    <div data-tool="autoscroll">Auto-scroll to load more</div>
+                                    <div data-tool="live" aria-pressed="false">Live updates</div>
+                                    <div data-tool="gallery">Follow gallery links</div>
+                                    <div data-tool="next">Follow next pages</div>
+                                    <div data-tool="tabs">Scan selected tabs</div>
+                                    <div data-tool="paste">Add image URLs…</div>
+                                    <div data-tool="rules">Rules for this website…</div>
+                                    <div class="menu-heading menu-section">Select</div>
+                                    <div data-tool="pick">Pick images on the page</div>
+                                    <div data-tool="duplicates">Select without near-duplicates</div>
+                                    <div data-tool="trust">Check origin and licence</div>
+                                    <div class="menu-heading menu-section">On-device AI</div>
+                                    <div data-tool="ai-find">Find by description…</div>
+                                    <div data-tool="ai-describe">Write names and alt text</div>
+                                    <div data-tool="ai-group">Group by subject</div>
+                                    <div data-tool="ai-text">Read text in images</div>
+                                    <div class="menu-heading menu-section">Save as one file</div>
+                                    <div data-tool="pdf">PDF</div>
+                                    <div data-tool="cbz">Comic archive (CBZ)</div>
+                                    <div data-tool="sheet">Contact sheet</div>
+                                    <div class="menu-heading menu-section">Export list</div>
+                                    <div data-tool="csv">CSV</div>
+                                    <div data-tool="json">JSON</div>
+                                </div>
+                            </div>
+                            <div id="sortTab" role="group" aria-label="Sort images" style="position: absolute;right: 1px;top: 12px;padding: 0px;margin-right: 0px;">
+                                <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false" aria-label="Sort images"><span class="menuLabel">
                                     <svg class="iconFunnel" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                         <path d="M4 4h16v2.17a3 3 0 0 1 -.76 2l-5.24 5.76v4a3 3 0 0 1 -.76 2l-2 2.17a3 3 0 0 1 -2.48 1h-.52a3 3 0 0 1 -2.48 -1l-2 -2.17a3 3 0 0 1 -.76 -2v-4l-5.24 -5.76a3 3 0 0 1 -.76 -2v-2.17z"/>
                                     </svg>
-                                </span>
+                                </span></button>
                                 <div class="selectMenu sortMenu">
                                     <div sortconf="pixels" class="selected">Pixel Size</div>
+                                    <div sortconf="bytes">File Size</div>
                                     <div sortconf="index">Position in Page (beta)</div>
+                                    <div sortconf="group">Subject (after grouping)</div>
                                 </div>
                             </div>
                             <div class="clearFilters" style="display:none;padding-right: 10px;margin-right: 0px;">
-                                <span class="menuLabel">Clear</span>
+                                <button type="button" class="menu-trigger" aria-label="Clear all filters"><span class="menuLabel">Clear</span></button>
                                 <div class="selectMenu" style="display:none;"></div>
                             </div>
                         </div>
@@ -227,6 +348,33 @@
             </table>
         </div>
     </div>
+    <section id="accessPanel" class="queue-panel" aria-label="Site access" hidden>
+        <p class="panel-text" role="status">Image Download cannot read this page yet. Click its icon in the browser toolbar to allow this page once, or approve access here.</p>
+        <div class="queue-panel__actions">
+            <button type="button" class="text-button" id="accessAllowSite" hidden></button>
+            <button type="button" class="text-button text-button--primary" id="accessAllowAll">Allow all websites</button>
+        </div>
+    </section>
+    <div id="liveBadge" class="live-badge" hidden>Live updates on</div>
+    <div id="toolProgress" class="tool-progress" role="status" hidden>
+        <span id="toolProgressText"></span>
+        <button type="button" class="text-button" id="toolProgressStop">Stop</button>
+    </div>
+    <section id="queuePanel" class="queue-panel" aria-label="Download progress" hidden>
+        <div id="queueStatus" role="status"></div>
+        <progress id="queueProgress" value="0" max="1" aria-label="Downloads finished"></progress>
+        <p id="queueNotes" class="panel-text" hidden></p>
+        <details id="queueFailures" class="queue-failures" hidden>
+            <summary>Show failed images</summary>
+            <ul id="queueFailureList"></ul>
+        </details>
+        <div class="queue-panel__actions">
+            <button type="button" class="text-button" id="queuePause">Pause</button>
+            <button type="button" class="text-button" id="queueCancel">Cancel all</button>
+            <button type="button" class="text-button text-button--primary" id="queueRetry">Retry failed</button>
+            <button type="button" class="text-button" id="queueClose">Close</button>
+        </div>
+    </section>
     <div id="imgsContainer">
         <div id="spinner" class="spinner">
             <span id="processedImages" style="position: absolute;top: -38px;left: 50%;transform:translateX(-50%);white-space:nowrap;">Loading...</span>
@@ -240,6 +388,14 @@
 <script type="text/javascript" src="external/jquery-ui.min.js"></script>
 <script type="text/javascript" src="sanitize.js"></script>
 <script type="text/javascript" src="filenameTokens.js"></script>
+<script type="text/javascript" src="downloadNaming.js"></script>
+<script type="text/javascript" src="filterTools.js"></script>
+<script type="text/javascript" src="imageProcess.js"></script>
+<script type="text/javascript" src="codecs.js"></script>
+<script type="text/javascript" src="zipWriter.js"></script>
+<script type="text/javascript" src="imageMetadata.js"></script>
+<script type="text/javascript" src="saveFolder.js"></script>
+<script type="text/javascript" src="siteAccess.js"></script>
 <script type="text/javascript" src="popup.js"></script>
 <script type="text/javascript" src="popup-bridge.js"></script>
 <div id="manyfiles" class="popupContainer" role="dialog" aria-modal="true" aria-labelledby="manyfilesnum">
@@ -259,13 +415,13 @@
             <input type="checkbox" name="donotbotherme" id="donotbotherme" /> <label for="donotbotherme" messagesKey="donotshowdialogagain" class="localizedSpan">Do not show this dialog again</label>
         </p>
         <div style="float:left;position: relative;left:50%;transform: translateX(-50%);margin-top:12px;margin-bottom: 18px; font-size:16px;">
-            <div id="manyfilesdownload" class="downloadButton">
+            <button type="button" id="manyfilesdownload" class="downloadButton">
                 <svg class="downloadButton__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2"/><path d="M7 11l5 5l5 -5"/><path d="M12 4l0 12"/></svg>
                 <span messagesKey="download" class="localizedSpan">Download</span>
-            </div>
-            <div id="manyfilescancel" class="downloadButton cancelButton" style="padding-left:12px;margin-left:10px;">
+            </button>
+            <button type="button" id="manyfilescancel" class="downloadButton cancelButton" style="padding-left:12px;margin-left:10px;">
                 <span messagesKey="cancel" class="localizedSpan">Cancel</span>
-            </div>
+            </button>
         </div>
     </div>
 </div>
@@ -335,13 +491,17 @@
                             <option value="ICO">ICO</option>
                             <option value="TIFF">TIFF</option>
                             <option value="AVIF">AVIF</option>
-                        </select>
+                            <option value="JXL">JPEG XL</option>
+                          <option value="HEIC">HEIC</option>
+</select>
                         <span class="to-label" style="color: var(--text-muted);">&nbsp;to&nbsp;</span>
                         <select id="convertToPrefs">
                             <option value="jpeg">JPEG</option>
                             <option value="png">PNG</option>
                             <option value="webp">WEBP</option>
-                        </select>
+                          <option value="avif">AVIF</option>
+ <option value="jxl">JPEG XL</option>
+</select>
                     </div>
 
                     <span class="prefsTip">
@@ -355,6 +515,27 @@
         </div>
         <div class="pref-section">
             <input type="checkbox" id="allframes" /><label for="allframes">Search in all frames, including adv and social.</label>
+        </div>
+        <div class="pref-section pref-section--inline">
+            <label class="pref-section__static-label" for="themeSelect">Theme:</label>
+            <select id="themeSelect">
+                <option value="dark">Dark</option>
+                <option value="light">Light</option>
+                <option value="system">Match system</option>
+            </select>
+        </div>
+        <div class="pref-section">
+            <p class="panel-text" id="accessStatus" role="status"></p>
+            <div class="pref-buttons">
+                <button type="button" class="text-button" id="accessPrefAll">Allow all websites</button>
+                <button type="button" class="text-button" id="accessPrefNone">Remove website access</button>
+            </div>
+        </div>
+        <div class="pref-section pref-buttons">
+            <button type="button" class="text-button" id="historyClear">Clear download history</button>
+            <button type="button" class="text-button" id="settingsExport">Export settings</button>
+            <button type="button" class="text-button" id="settingsImport">Import settings</button>
+            <input type="file" id="settingsFile" accept="application/json,.json" aria-label="Settings file" hidden>
         </div>
         <div class="pref-section pref-section--inline">
             <span class="pref-section__static-label">Open with Hotkey:</span>
@@ -378,6 +559,38 @@
 <!-- Rating popup removed for cleaner UX -->
 <!-- GoGather promotional modal removed -->
 
+<dialog id="previewDialog" class="sheet preview" aria-labelledby="previewTitle">
+    <p class="preview__title" id="previewTitle"></p>
+    <p class="preview__info" id="previewInfo" aria-live="polite"></p>
+    <div class="preview__stage"><img id="previewImage" alt=""></div>
+    <dl class="preview__details" id="previewDetails"></dl>
+    <div class="sheet__actions">
+        <button type="button" class="text-button" id="previewPrevious">Previous</button>
+        <button type="button" class="text-button" id="previewNext">Next</button>
+        <button type="button" class="text-button" id="previewSelect">Select</button>
+        <button type="button" class="text-button" id="previewCopy">Copy image</button>
+        <button type="button" class="text-button text-button--primary" id="previewDownload">Download</button>
+        <button type="button" class="text-button" id="previewClose">Close</button>
+    </div>
+</dialog>
+<dialog id="urlListDialog" class="sheet" aria-labelledby="urlListTitle">
+    <h2 id="urlListTitle">Add image URLs</h2>
+    <label for="urlListInput">Paste image addresses, one per line.</label>
+    <textarea id="urlListInput" spellcheck="false" placeholder="https://example.com/photo.jpg"></textarea>
+    <div class="sheet__actions">
+        <button type="button" class="text-button" id="urlListCancel">Cancel</button>
+        <button type="button" class="text-button text-button--primary" id="urlListAdd">Add images</button>
+    </div>
+</dialog>
+<dialog id="searchConsent" class="sheet" aria-labelledby="searchConsentTitle">
+    <h2 id="searchConsentTitle">Search with Google?</h2>
+    <p>This opens Google Images in a new tab and sends it this image's web address. Everything else in this extension stays on your device.</p>
+    <div class="sheet__actions">
+        <button type="button" class="text-button" id="searchConsentCancel">Cancel</button>
+        <button type="button" class="text-button text-button--primary" id="searchConsentAccept">Search with Google</button>
+    </div>
+</dialog>
+
 <!-- Footer -->
 <div id="extensionFooter">
   <span>Image Download - Batch · by Ritesh Rana</span>
@@ -393,6 +606,75 @@
   <button id="goGatherTopClick" type="button"></button>
 </div>
 
-
+<dialog id="siteRuleDialog" class="sheet" aria-labelledby="siteRuleTitle">
+    <h2 id="siteRuleTitle">Rules for <span id="ruleHost"></span></h2>
+    <label for="ruleInclude">Only images inside (CSS selector)</label>
+    <input type="text" id="ruleInclude" autocomplete="off" spellcheck="false" placeholder=".product-gallery">
+    <label for="ruleExclude">Never images inside (CSS selector)</label>
+    <input type="text" id="ruleExclude" autocomplete="off" spellcheck="false" placeholder="header, .ads">
+    <label for="ruleFind">Replace in addresses (regular expression)</label>
+    <input type="text" id="ruleFind" autocomplete="off" spellcheck="false" placeholder="_thumb(?=\.)">
+    <label for="ruleReplace">With</label>
+    <input type="text" id="ruleReplace" autocomplete="off" spellcheck="false">
+    <p class="sheet__error" id="ruleError" role="alert"></p>
+    <div class="sheet__actions">
+        <button type="button" class="text-button" id="ruleDelete">Delete rule</button>
+        <button type="button" class="text-button" id="ruleCancel">Cancel</button>
+        <button type="button" class="text-button text-button--primary" id="ruleSave">Save and scan again</button>
+    </div>
+</dialog>
+<dialog id="credentialsDialog" class="sheet" aria-labelledby="credentialsTitle">
+    <form method="dialog">
+        <h2 id="credentialsTitle">Content Credentials would be lost</h2>
+        <p><span id="credentialsCount"></span> signed information about where it comes from. Converting, resizing or cleaning a file removes that signature.</p>
+        <div class="sheet__actions">
+            <button type="submit" class="text-button" value="">Cancel</button>
+            <button type="submit" class="text-button" value="convert">Change them anyway</button>
+            <button type="submit" class="text-button text-button--primary" value="keep">Keep those originals</button>
+        </div>
+    </form>
+</dialog>
+<dialog id="aiFindDialog" class="sheet" aria-labelledby="aiFindTitle">
+    <h2 id="aiFindTitle">Find images by description</h2>
+    <label for="aiFindInput">Show images of</label>
+    <input type="text" id="aiFindInput" maxlength="200" autocomplete="off" placeholder="red shoes on a white background">
+    <div class="sheet__actions">
+        <button type="button" class="text-button" id="aiFindCancel">Cancel</button>
+        <button type="button" class="text-button text-button--primary" id="aiFindStart">Find</button>
+    </div>
+</dialog>
+<dialog id="aiDownloadDialog" class="sheet" aria-labelledby="aiDownloadTitle">
+    <form method="dialog">
+        <h2 id="aiDownloadTitle">Download the AI model?</h2>
+        <p>Your browser needs to download its built-in AI model once. It can take several gigabytes. Images stay on this computer.</p>
+        <div class="sheet__actions">
+            <button type="submit" class="text-button" value="">Cancel</button>
+            <button type="submit" class="text-button text-button--primary" value="download">Download</button>
+        </div>
+    </form>
+</dialog>
+<dialog id="aiTextDialog" class="sheet" aria-labelledby="aiTextTitle">
+    <h2 id="aiTextTitle">Text in images</h2>
+    <textarea id="aiTextOutput" readonly aria-labelledby="aiTextTitle"></textarea>
+    <div class="sheet__actions">
+        <button type="button" class="text-button" id="aiTextClose">Close</button>
+        <button type="button" class="text-button text-button--primary" id="aiTextCopy">Copy</button>
+    </div>
+</dialog>
+<script src="popup-queue.js"></script>
+<script src="popup-preview.js"></script>
+<script src="popup-tools.js"></script>
+<script type="text/javascript" src="popup-trust.js"></script>
+<script type="text/javascript" src="popup-access.js"></script>
+<script type="text/javascript" src="pageCrawler.js"></script>
+<script type="text/javascript" src="popup-discover.js"></script>
+<script type="text/javascript" src="colorTools.js"></script>
+<script type="text/javascript" src="popup-filters.js"></script>
+<script type="text/javascript" src="pdfWriter.js"></script>
+<script type="text/javascript" src="popup-export.js"></script>
+<script type="text/javascript" src="aiTools.js"></script>
+<script type="text/javascript" src="popup-ai.js"></script>
+<script type="text/javascript" src="popup-dialogs.js"></script>
+<script src="popup-settings.js"></script>
 </body>
 </html>

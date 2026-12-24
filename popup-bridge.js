@@ -88,11 +88,10 @@
 
   // Collect grid image URLs: selected cards if any are selected, else all.
   function getImageUrls() {
-    var selected = document.querySelectorAll('.imgContainer.imgSelected:not(.excluded)');
-    var nodes = selected.length ? selected : document.querySelectorAll('.imgContainer:not(.excluded)');
-    var urls = [];
-    for (var i = 0; i < nodes.length; i++) urls.push(nodes[i].getAttribute('imgsrc'));
-    return dedupeUrls(urls);
+    var state = ImageBatch.state;
+    var visible = state.visible.map(function (img) { return img.url; });
+    var selected = visible.filter(function (url) { return state.selectedUrls.has(url); });
+    return dedupeUrls(selected.length ? selected : visible);
   }
 
   function showToast(message) {

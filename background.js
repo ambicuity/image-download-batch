@@ -20,8 +20,10 @@
 (function () {
   'use strict';
 
-  importScripts('sanitize.js');
-  importScripts('downloadNaming.js');
+  if (typeof importScripts === 'function') {
+    importScripts('sanitize.js');
+    importScripts('downloadNaming.js');
+  }
 
   /* =========================================================================
    * 1. Storage wrapper
@@ -197,6 +199,9 @@
     if (!message || typeof message.msg !== 'string') {
       return false;
     }
+    // Content scripts run inside web pages; they may only open the extension.
+    if (sender.tab && message.msg !== 'openExtension' &&
+        String(sender.url || '').indexOf(chrome.runtime.getURL('')) !== 0) return false;
 
     try {
       switch (message.msg) {
@@ -219,11 +224,11 @@
               originalName: resolvedName, url: sourceUrl,
               index: Math.max(1, parseInt(message.index, 10) || 1),
               options: message.downloadOptions || {},
+              meta: message.meta,
               storedOptions: downloadOptions
             });
-            chrome.downloads.download({ url: message.url, filename: filename, conflictAction: 'uniquify' }, function (id) {
-              var error = chrome.runtime.lastError;
-              sendResponse(error ? { success: false, error: error.message } : { success: true, id: id });
+            return startDownload(message.url, filename).then(function (id) {
+              sendResponse({ success: true, id: id });
             });
           }).catch(function (error) {
             // Name resolution must never leave the popup hanging: a rejected
@@ -446,7 +451,10 @@
     chrome.action.onClicked.addListener(function (tab) {
       // Call synchronously within the toolbar/shortcut gesture, before any
       // storage access. Popup mode is handled by action.default_popup.
-      if (!chrome.sidePanel || !tab || tab.id == null) return;
+      if (!tab || tab.id == null) return;
+      // The click gave access to this tab; an open panel can scan it now.
+      chrome.runtime.sendMessage({ type: 'imgdl_activated', tabId: tab.id }, function () { void chrome.runtime.lastError; });
+      if (!chrome.sidePanel) return;
       try {
         Promise.resolve(chrome.sidePanel.open({ tabId: tab.id })).catch(function (error) {
           console.error('Could not open image download side panel:', error);

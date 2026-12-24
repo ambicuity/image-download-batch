@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Build the Chrome Web Store upload package (runtime files only).
-# Usage: scripts/build-zip.sh [output.zip]
+# Build the store upload package (runtime files only).
+# Usage: scripts/build-zip.sh [output.zip] [chrome|edge|firefox]
 # Produces a zip with manifest.json at the archive root and no dev/tooling files.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+TARGET="${2:-chrome}"
 OUT="${1:-image-download-batch.zip}"
 # make OUT absolute
 case "$OUT" in /*) : ;; *) OUT="$ROOT/$OUT" ;; esac
@@ -16,12 +17,17 @@ trap 'rm -rf "$STAGE"' EXIT
 
 # --- runtime root files (fail if a required one is missing) ---
 ROOT_FILES=(
-  manifest.json
   bg-entry.js background.js contextMenu.js filenameTokens.js downloadNaming.js
-  popup.html popup.css popup.js popup-bridge.js
-  inject.js imageScraper.js captureSelection.js sanitize.js
+  downloadQueue.js imageProcess.js filterTools.js theme.js
+  popup.html popup.css popup-features.css popup.js popup-bridge.js
+  popup-queue.js popup-preview.js popup-tools.js popup-settings.js
+  codecs.js offscreen.html offscreen.js zipWriter.js imageMetadata.js
+  saveFolder.js saveFolder.html saveFolder-page.js siteAccess.js siteScripts.js
+  popup-trust.js popup-access.js popup-discover.js popup-filters.js
+  popup-export.js popup-ai.js popup-dialogs.js
+  pageCrawler.js colorTools.js pdfWriter.js aiTools.js liveWatch.js pagePicker.js
+  autoScroll.js inject.js imageScraper.js captureSelection.js sanitize.js
   welcome.html welcome.js
-  733.js
   icon16.png icon48.png icon128.png
 )
 for f in "${ROOT_FILES[@]}"; do
@@ -29,13 +35,15 @@ for f in "${ROOT_FILES[@]}"; do
   cp "$f" "$STAGE/"
 done
 
+node "$ROOT/scripts/make-manifest.cjs" "$TARGET" > "$STAGE/manifest.json"
+
 # --- optional root assets (copy if present) ---
-for f in *.LICENSE.txt onboarding_1.jpg onboarding_2.jpg onboarding_3.jpg onboarding_4.jpg; do
+for f in onboarding_1.jpg onboarding_2.jpg onboarding_3.jpg onboarding_4.jpg; do
   [ -e "$f" ] && cp "$f" "$STAGE/" || true
 done
 
 # --- runtime directories ---
-for d in _locales fonts external images; do
+for d in _locales fonts external images codecs; do
   [ -d "$d" ] && cp -R "$d" "$STAGE/" || true
 done
 
@@ -47,6 +55,6 @@ VERSION="$(node -e "process.stdout.write(JSON.parse(require('fs').readFileSync('
 rm -f "$OUT"
 ( cd "$STAGE" && zip -rqX "$OUT" . -x "*.DS_Store" )
 
-echo "Built: $OUT"
+echo "Built: $OUT ($TARGET)"
 echo "Version: $VERSION"
 echo "Files: $(unzip -l "$OUT" | tail -1 | awk '{print $2}')"
