@@ -27,7 +27,7 @@ class Element {
   removeChild(el) { this.children = this.children.filter(c => c !== el); el.parent = null; }
   removeEventListener() {}
   addEventListener(k, fn) { (this.events[k] ||= []).push(fn); }
-  fire(k, extra = {}) { (this.events[k] || []).forEach(fn => fn({ target: this, ...extra })); }
+  fire(k, extra = {}) { (this.events[k] || []).forEach(fn => fn({ target: this, stopPropagation() {}, preventDefault() {}, ...extra })); }
   contains(el) { return this === el || this.children.some(c => c.contains(el)); }
   matches(sel) {
     if (sel === 'label') return this.tagName === 'LABEL';
@@ -46,10 +46,12 @@ function popup() {
   document.readyState = 'loading'; document.body = new Element(); document.head = new Element();
   document.getElementById = id => ids[id] || null;
   document.createElement = tag => new Element(tag);
+  document.dispatchEvent = () => true;
   document.querySelectorAll = sel => sel.startsWith('.imgContainer') ? ids.imgsContainer.querySelectorAll(sel) : [];
   document.querySelector = sel => document.querySelectorAll(sel)[0] || null;
   const messages = [], probes = [], timers = new Map(); let timerId = 0;
   const context = vm.createContext({ document, URL, URLSearchParams, Blob, Set, Uint8Array, TextEncoder, AbortController, atob, unescape, encodeURIComponent,
+    CustomEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     window: { location: { search: '' } },
     getComputedStyle: () => ({ display: 'none' }),
     setTimeout: fn => { timers.set(++timerId, fn); return timerId; }, clearTimeout: id => timers.delete(id),
@@ -57,13 +59,26 @@ function popup() {
     chrome: { runtime: { sendMessage: (m, cb) => { messages.push(m); if (cb) cb({ success: true }); } },
       tabs: { sendMessage() {} }, storage: { local: { set() {} } }, i18n: { getMessage: () => '' } }
   });
-  const code = source('popup.js').replace('  // Boot\n', '  // Boot\n globalThis.api = { state, show, wireDownloadMenu, wireFilters, renderImages, probeImageDimensions, dataUrlToBlob, downloadSingleImage, downloadDataUrl, applyFiltersAndSort, applyPreferences, wirePreferences, savePreferences, fetchAsBlob, loadZipLibrary, getZipEntry, listenForReturnSelection, listenForTabChanges, cropDataUrl, convertImage, downloadAsZip, getZipConstructor, getExtensionFromUrl, startScraping, wireReloadAndStop, clearFilters };\n');
+  ['filterTools.js', 'zipWriter.js', 'imageMetadata.js', 'imageProcess.js'].forEach(file => vm.runInContext(source(file), context));
+  const code = source('popup.js').replace('  // Boot\n', '  // Boot\n globalThis.api = { state, show, wireDownloadMenu, wireFilters, renderImages, probeImageDimensions, dataUrlToBlob, downloadSingleImage, downloadDataUrl, applyFiltersAndSort, applyPreferences, wirePreferences, savePreferences, fetchAsBlob, getZipEntry, listenForReturnSelection, listenForTabChanges, cropDataUrl, convertImage, downloadAsZip, getExtensionFromUrl, startScraping, wireReloadAndStop, clearFilters };\n');
   vm.runInContext(code, context);
   return { ...context.api, context, document, ids, messages, probes, flush: () => { const fns = [...timers.values()]; timers.clear(); fns.forEach(fn => fn()); } };
 }
+const STREAMS = { ReadableStream, Response, TextEncoder, TextDecoder };
+/** Run the real ZIP code and return the archive it would have saved. */
+async function saveZip(p, urls) {
+  let saved;
+  ['filenameTokens.js', 'sanitize.js'].forEach(file => vm.runInContext(source(file), p.context));
+  Object.assign(p.context, STREAMS);
+  p.context.URL = class extends URL { static createObjectURL(blob) { saved = blob; return 'blob:x'; } static revokeObjectURL() {} };
+  p.context.chrome.downloads = { download: (_, done) => done(1) };
+  p.context.fetch = async () => ({ ok: true, blob: async () => new Blob(['image'], { type: 'image/png' }) });
+  await p.downloadAsZip(urls);
+  return saved;
+}
 function worker(failWrite = false) {
   let message, installed, determining, actionClicked; const downloads = []; let clears = 0;
-  const chrome = { runtime: { id: 'test', onMessage: { addListener: fn => message = fn }, onConnect: { addListener() {} }, onInstalled: { addListener: fn => installed = fn } },
+  const chrome = { runtime: { id: 'test', sendMessage() {}, onMessage: { addListener: fn => message = fn }, onConnect: { addListener() {} }, onInstalled: { addListener: fn => installed = fn } },
     storage: { local: { get: (_, cb) => cb({}), set: (_, cb) => { chrome.runtime.lastError = failWrite ? { message: 'quota' } : undefined; cb(); chrome.runtime.lastError = undefined; } },
       sync: { get: (_, cb) => cb({ savefilename: 'kept' }), clear: cb => { clears++; cb(); } } },
     action: { setPopup() {}, onClicked: { addListener: fn => actionClicked = fn } }, downloads: { download: (opts, cb) => { downloads.push(opts); cb(downloads.length); }, onDeterminingFilename: { addListener: fn => determining = fn }, onChanged: { addListener() {} } } };
@@ -71,7 +86,7 @@ function worker(failWrite = false) {
   context.importScripts = file => vm.runInContext(source(file), context);
   vm.runInContext(source('filenameTokens.js'), context);
   vm.runInContext(source('background.js'), context);
-  return { context, downloads, clickAction: tab => actionClicked(tab), sendAsync: (m, sender = {}) => new Promise(resolve => message(m, sender, resolve)), send: m => message(m, {}, () => {}), migrate: () => installed({ reason: 'update' }), determining, get clears() { return clears; } };
+  return { context, downloads, clickAction: tab => actionClicked(tab), sendAsync: (m, sender = {}) => new Promise(resolve => message(m, sender, resolve)), sendRaw: (m, sender) => message(m, sender, () => {}), send: m => message(m, {}, () => {}), migrate: () => installed({ reason: 'update' }), determining, get clears() { return clears; } };
 }
 
 test('1: hidden download menu and modal open; menu inputs do not close it', () => {
@@ -96,10 +111,10 @@ test('2: dimensions arriving after render reapply size and pixel sort', () => {
 test('3: selection survives filter and sort rerenders', () => {
   const p = popup(); const url = 'https://x/a.jpg';
   p.state.allImages = [{ url, index: 0, loaded: true, w: 100, h: 100 }]; p.renderImages();
-  let cb = p.ids.imgsContainer.querySelector('.imgCheckbox'); cb.checked = true; cb.fire('change');
+  let cb = p.ids.imgsContainer.querySelector('.imgCheckbox'); cb.checked = true; cb.fire('click');
   p.state.filters.url = 'missing'; p.renderImages(); p.state.filters.url = ''; p.renderImages();
   cb = p.ids.imgsContainer.querySelector('.imgCheckbox'); assert.equal(cb.checked, true);
-  cb.checked = false; cb.fire('change'); p.renderImages(); assert.equal(p.ids.imgsContainer.querySelector('.imgCheckbox').checked, false);
+  cb.checked = false; cb.fire('click'); p.renderImages(); assert.equal(p.ids.imgsContainer.querySelector('.imgCheckbox').checked, false);
 });
 test('4: editing custom size updates the filter without reclicking the option', () => {
   const p = popup(); p.wireFilters(); p.ids.minwidthinput.value = '600'; p.ids.minheightinput.value = '300'; p.ids.minwidthinput.fire('input');
@@ -175,12 +190,6 @@ test('12: ZIP fetch skips HTTP errors and returns successful image bytes', async
   assert.equal(await new Promise(resolve => p.fetchAsBlob('https://x/missing.png', resolve)), null);
   p.context.fetch = async () => ({ ok: true, blob: async () => new Blob(['image'], { type: 'image/png' }) });
   assert.equal(await (await new Promise(resolve => p.fetchAsBlob('https://x/good.png', resolve))).text(), 'image');
-});
-test('13: ZIP library failure rejects once and permits a later retry', async () => {
-  const p = popup(); const pending = p.loadZipLibrary();
-  p.document.head.children[0].onerror(); await assert.rejects(pending, /Could not load/);
-  const retry = p.loadZipLibrary(); p.context.JSZip = function Zip() {};
-  p.document.head.children[0].onload(); assert.equal(await retry, p.context.JSZip);
 });
 test('14: ZIP uses naming tokens, source domains, and image MIME extension', async () => {
   const p = popup(); vm.runInContext(source('filenameTokens.js'), p.context); vm.runInContext(source('sanitize.js'), p.context);
@@ -260,22 +269,20 @@ test('21: conversion timeout completes only once and ZIP ignores zero successful
   p.convertImage('https://x/hanging.png', 'png', result => { assert.equal(result, null); completions++; });
   p.flush(); p.probes[0].onerror(); assert.equal(completions, 1);
   vm.runInContext(source('filenameTokens.js'), p.context); vm.runInContext(source('sanitize.js'), p.context);
-  p.context.JSZip = function () { this.file = () => {}; this.generateAsync = () => { throw new Error('Should not create an empty ZIP'); }; };
+  Object.assign(p.context, STREAMS);
   p.context.fetch = async () => ({ ok: false, status: 404 });
   await p.downloadAsZip(['https://x/missing.png']);
   assert.ok(p.document.body.children.some(el => el.children.some(toast => toast.textContent.includes('No images could be fetched'))));
 });
 
 
-test('22: vendored webpack chunk exports a usable JSZip constructor', async () => {
-  const p = popup(); p.context.self = p.context; p.context.setImmediate = setImmediate; p.context.ArrayBuffer = ArrayBuffer;
-  vm.runInContext(source('733.js'), p.context);
-  assert.equal(p.context.JSZip, undefined);
-  const Zip = p.getZipConstructor(); assert.equal(typeof Zip, 'function');
-  const archive = new Zip(); archive.file('photo.txt', 'original bytes');
-  const bytes = await archive.generateAsync({ type: 'uint8array' });
-  const reopened = await Zip.loadAsync(bytes);
-  assert.equal(await reopened.file('photo.txt').async('string'), 'original bytes');
+test('22: a ZIP written by the popup opens with its original bytes', async () => {
+  const p = popup(); const saved = await saveZip(p, ['https://x/photo.png']);
+  const { execFileSync } = require('node:child_process');
+  const file = path.join(fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'idb-zip-')), 'a.zip');
+  fs.writeFileSync(file, Buffer.from(await saved.arrayBuffer()));
+  assert.equal(execFileSync('unzip', ['-p', file, 'imgi_1_photo.png'], { encoding: 'utf8' }), 'image');
+  fs.rmSync(path.dirname(file), { recursive: true });
 });
 test('23: non-base64 SVG data URIs retain their image format', () => {
   const p = popup(); assert.equal(p.getExtensionFromUrl('data:image/svg+xml,%3Csvg/%3E'), 'SVG');
@@ -289,7 +296,7 @@ test('24: side panel follows its window active tab and discards stale scan respo
   p.context.chrome.tabs.query = (_, cb) => cb([{ id: 2, windowId: 8, url: 'https://x/new' }]);
   p.context.chrome.tabs.onActivated = { addListener: fn => listeners.activated = fn };
   p.context.chrome.tabs.onUpdated = { addListener: fn => listeners.updated = fn };
-  p.context.chrome.scripting = { executeScript: (opts, cb) => scans.push({ opts, cb }) };
+  p.context.chrome.scripting = { executeScript: (opts, cb) => { if (opts.files[0] === 'imageScraper.js') scans.push({ opts, cb }); } };
   p.startScraping(); p.listenForTabChanges();
   listeners.activated({ tabId: 99, windowId: 9 }); assert.equal(scans.length, 1);
   listeners.activated({ tabId: 2, windowId: 8 }); assert.equal(scans[1].opts.target.tabId, 2);
@@ -358,7 +365,8 @@ test('B4: extensionless image URLs still download with an image extension', asyn
 });
 test('B5: ZIP fetches run with bounded concurrency so queued requests do not time out', async () => {
   const p = popup(); vm.runInContext(source('filenameTokens.js'), p.context); vm.runInContext(source('sanitize.js'), p.context);
-  p.context.JSZip = function () { this.file = () => {}; this.generateAsync = async () => new Blob(['zip']); };
+  Object.assign(p.context, STREAMS); p.context.URL = Object.assign(function (...a) { return new URL(...a); }, { createObjectURL: () => 'blob:x', revokeObjectURL() {} });
+  p.context.chrome.downloads = { download: (_, done) => done(1) };
   const pending = []; let inFlight = 0, maxInFlight = 0;
   p.context.fetch = () => { inFlight++; maxInFlight = Math.max(maxInFlight, inFlight); return new Promise(resolve => pending.push(() => { inFlight--; resolve({ ok: true, blob: async () => new Blob(['a'], { type: 'image/png' }) }); })); };
   const urls = Array.from({ length: 20 }, (_, i) => 'https://x/' + i + '.png');
@@ -408,4 +416,11 @@ test('B10: pages cannot open the extension UI without a user gesture', () => {
     chrome: { runtime: { onMessage: { addListener() {} }, sendMessage: (_, cb) => { sent++; cb(); } } } });
   bridge({ source: window, data: { action: 'imgdl_open' } }); assert.equal(sent, 0);
   activation.isActive = true; bridge({ source: window, data: { action: 'imgdl_open' } }); assert.equal(sent, 1);
+});
+
+test('content scripts can open the extension but not start downloads or close tabs', () => {
+  const w = worker(); w.context.chrome.runtime.getURL = file => 'chrome-extension://test/' + file;
+  const fromPage = { tab: { id: 7 }, url: 'https://evil.test/' };
+  assert.equal(w.sendRaw({ msg: 'downloadImage', url: 'https://evil.test/a.png', index: 1 }, fromPage), false);
+  assert.equal(w.sendRaw({ msg: 'closeTab', tabId: 1 }, fromPage), false);
 });

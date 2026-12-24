@@ -17,6 +17,9 @@
 (function () {
     'use strict';
 
+    // Added when the popup opens, and again by the browser on approved sites.
+    if (window.__idbInject) return;
+
     /* ------------------------------------------------------------------ *
      * Constants
      * ------------------------------------------------------------------ */
@@ -277,7 +280,7 @@
      * ------------------------------------------------------------------ */
     // Expose a tiny debug API under a namespaced global so it never collides.
     window.__idbInject = {
-        version: '1.0.4',
+        version: '1.1.0',
         highlight: applyHighlights,
         clear: clearHighlights,
         debug: debugEnabled

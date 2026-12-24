@@ -20,7 +20,7 @@
   'use strict';
 
   // Image file extensions recognised in a file name.
-  var IMAGE_EXT_RE = /\.(?:jpe?g|png|gif|webp|avif|svg|bmp|ico|tiff?|jfif|heic|heif)$/i;
+  var IMAGE_EXT_RE = /\.(?:jpe?g|png|gif|webp|avif|svg|bmp|ico|tiff?|jfif|heic|heif|jxl)$/i;
 
   // Server-script suffixes replaced by the inferred image extension
   // (view.php -> view.jpg).
@@ -60,7 +60,9 @@
     if (typeof fetch !== 'function') return Promise.resolve('');
     var controller = new AbortController();
     var timer = setTimeout(function () { controller.abort(); }, HEAD_TIMEOUT_MS);
-    return fetch(url, { method: 'HEAD', credentials: 'include', signal: controller.signal }).then(function (response) {
+    function head(credentials) { return fetch(url, { method: 'HEAD', credentials: credentials, signal: controller.signal }); }
+    // Without access to the site only public files answer, and only without cookies.
+    return head('include').catch(function () { return head('omit'); }).then(function (response) {
       var type = (response.ok && response.headers.get('content-type')) || '';
       var match = type.match(/^\s*image\/([a-z0-9.+-]+)/i);
       return match ? normalizeImageExt(match[1]) : '';
@@ -180,6 +182,16 @@
   }
 
   /**
+   * Pages choose the addresses, so "holiday.jpg.exe" may be offered as an
+   * image. A name never ends in a type that could be opened as a program.
+   */
+  function withSafeExtension(name) {
+    var isRisky = /\.(?=[a-z0-9]*[a-z])[a-z0-9]{2,12}$/i.test(name) && !IMAGE_EXT_RE.test(name) &&
+      (!SCRIPT_EXT_RE.test(name) || /\.html?$/i.test(name));
+    return isRisky ? name + '.bin' : name;
+  }
+
+  /**
    * Build the final filename for an extension-initiated download.
    *
    * @param {object} params
@@ -187,6 +199,7 @@
    * @param {string} params.url — source URL
    * @param {number} params.index — batch position
    * @param {object} [params.options] — per-request naming settings
+   * @param {object} [params.meta] — {title, alt, width, height} for the name tokens
    * @param {object} [params.storedOptions] — options kept by the worker
    * @returns {string} shaped filename (may include a subfolder path)
    */
@@ -215,13 +228,13 @@
       // Use the token template. applyFilenameTokens handles {ext} inclusion
       // and auto-appends the extension when {ext} is absent.
       if (typeof globalThis.applyFilenameTokens === 'function') {
-        shaped = globalThis.applyFilenameTokens(template, {
+        shaped = globalThis.applyFilenameTokens(template, Object.assign({}, params.meta, {
           name: base,
           index: params.index || extractIndexFromUrl(url),
           ext: ext,
           url: url,
           now: new Date()
-        });
+        }));
       } else {
         shaped = template ? template + (ext ? '.' + ext : '') : originalName;
       }
@@ -231,7 +244,7 @@
       shaped = 'imgi_' + index + '_' + originalName;
     }
 
-    shaped = sanitizeFilename(shaped);
+    shaped = withSafeExtension(sanitizeFilename(shaped));
 
     // Treat user input as one folder segment, preventing invalid download paths.
     var folder = resolveSubfolder(folderPref, url);
@@ -243,6 +256,32 @@
     return shaped;
   }
 
+  const BLOB_URL_LIFETIME_MS = 60000;
+
+  /**
+   * Start a browser download and wait until it was accepted.
+   * @param {string} requested — an http(s), data: or blob: address
+   * @param {string} filename — path below the Downloads folder
+   * @returns {Promise<number>} the browser's download id
+   */
+  function startDownload(requested, filename) {
+    // Firefox refuses to download data: addresses, but its worker is a page.
+    const isPage = typeof document !== 'undefined' && requested.startsWith('data:');
+    return Promise.resolve(isPage ? fetch(requested).then(r => r.blob()).then(b => URL.createObjectURL(b)) : requested)
+      .then(url => requestDownload(url, filename));
+  }
+
+  function requestDownload(url, filename) {
+    return new Promise((resolve, reject) => {
+      chrome.downloads.download({ url, filename, conflictAction: 'uniquify' }, id => {
+        const error = chrome.runtime.lastError;
+        if (url.startsWith('blob:')) setTimeout(() => URL.revokeObjectURL(url), BLOB_URL_LIFETIME_MS);
+        if (error || id === undefined) reject(new Error(error ? error.message : 'The download did not start.'));
+        else resolve(id);
+      });
+    });
+  }
+
   var api = {
     IMAGE_EXT_RE: IMAGE_EXT_RE,
     SCRIPT_EXT_RE: SCRIPT_EXT_RE,
@@ -251,7 +290,8 @@
     resolveFinalName: resolveFinalName,
     resolveSubfolder: resolveSubfolder,
     inferImageExtension: inferImageExtension,
-    shapeDownloadFilename: shapeDownloadFilename
+    shapeDownloadFilename: shapeDownloadFilename,
+    startDownload: startDownload
   };
 
   if (typeof globalThis !== 'undefined') {

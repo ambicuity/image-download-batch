@@ -17,8 +17,19 @@
   /** Image file extensions used for <a> link and raw-URL discovery. */
   var IMAGE_EXTENSIONS = [
     'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg',
-    'bmp', 'ico', 'tif', 'tiff', 'jfif', 'heic', 'heif'
+    'bmp', 'ico', 'tif', 'tiff', 'jfif', 'heic', 'heif', 'jxl'
   ];
+
+  /** CSS properties that can draw an image. */
+  var CSS_IMAGE_PROPERTIES = ['background-image', 'mask-image', '-webkit-mask-image',
+    'border-image-source', 'list-style-image', 'content'];
+  var PSEUDO_ELEMENTS = ['::before', '::after'];
+  var MAX_ALT_LENGTH = 200;
+
+  /** Limits for images that only exist inside the page (canvas, blob:). */
+  var MAX_EMBEDDED_IMAGES = 50;
+  var MAX_EMBEDDED_CHARS = 30 * 1024 * 1024;
+  var MIN_CANVAS_SIZE = 32;
 
   /** <link> rel values that point to an image resource. */
   var IMAGE_LINK_RELS = [
@@ -355,10 +366,19 @@
   function discoverImages() {
     var registry = makeUrlRegistry();
     var collected = [];
+    var alts = Object.create(null);
 
     function add(url) {
       var resolved = resolveUrl(url);
       if (registry.add(resolved)) collected.push(resolved);
+      return resolved;
+    }
+
+    function addCssImages(style) {
+      if (!style) return;
+      CSS_IMAGE_PROPERTIES.forEach(function (property) {
+        extractBackgroundUrls(style.getPropertyValue(property)).forEach(add);
+      });
     }
 
     // --- 1. <img> tags (including lazy-load data-* attributes) -------------
@@ -369,7 +389,10 @@
 
       // Primary source.
       var src = img.currentSrc || img.src;
-      if (src) add(src);
+      if (src) {
+        var shown = add(src);
+        if (img.alt && !alts[shown]) alts[shown] = img.alt.trim().slice(0, MAX_ALT_LENGTH);
+      }
 
       // Lazy-loading fallback attributes.
       var lazyAttrs = ['data-src', 'data-original', 'data-lazy', 'lazy-src',
@@ -476,19 +499,12 @@
         var el = allElements[ei];
         var style = getComputedStyle(el);
         if (!style) continue;
-        var bgImage = style.getPropertyValue('background-image');
-        if (bgImage && bgImage !== 'none') {
-          var bgUrls = extractBackgroundUrls(bgImage);
-          for (var bi = 0; bi < bgUrls.length; bi++) add(bgUrls[bi]);
-        }
-        // Also check the shorthand `background` property.
-        var bg = style.getPropertyValue('background');
-        if (bg && bg.indexOf('url(') !== -1) {
-          var bgShorthandUrls = extractBackgroundUrls(bg);
-          for (var bs = 0; bs < bgShorthandUrls.length; bs++) {
-            add(bgShorthandUrls[bs]);
-          }
-        }
+        addCssImages(style);
+        PSEUDO_ELEMENTS.forEach(function (pseudo) {
+          var pseudoStyle = getComputedStyle(el, pseudo);
+          // "none" means the pseudo-element is not rendered at all.
+          if (pseudoStyle && pseudoStyle.content !== 'none') addCssImages(pseudoStyle);
+        });
       }
     } catch (e) {
       // getComputedStyle can throw on detached elements — skip.
@@ -507,7 +523,7 @@
       if (html) {
         // Match src/href/content/poster/data attribute values ending in
         // image extensions, as well as bare http(s) image URLs.
-        var rawRe = /https?:\/\/[^\s"'<>)]+\.(?:jpeg|jpg|png|gif|webp|avif|svg|bmp|ico|tiff|tif|jfif|heic|heif)(?=[?#\s\"'<>)]|$)(?:\?[^\s\"'<>)#]*)?(?:#[^\s\"'<>)]*)?/gi;
+        var rawRe = /https?:\/\/[^\s"'<>)]+\.(?:jpeg|jpg|png|gif|webp|avif|svg|bmp|ico|tiff|tif|jfif|heic|heif|jxl)(?=[?#\s\"'<>)]|$)(?:\?[^\s\"'<>)#]*)?(?:#[^\s\"'<>)]*)?/gi;
         var rawMatch;
         while ((rawMatch = rawRe.exec(html)) !== null) {
           add(rawMatch[0].replace(/&amp;/g, '&'));
@@ -528,18 +544,11 @@
         }
       }
       try {
-        var ss = getComputedStyle(el);
-        if (ss) {
-          var bi = ss.getPropertyValue('background-image');
-          if (bi && bi !== 'none') {
-            var bu = extractBackgroundUrls(bi);
-            for (var buIdx = 0; buIdx < bu.length; buIdx++) add(bu[buIdx]);
-          }
-        }
+        addCssImages(getComputedStyle(el));
       } catch (e) {}
     });
 
-    return collected;
+    return { images: collected, alts: alts };
   }
 
   // ---------------------------------------------------------------------------
@@ -547,8 +556,11 @@
   // ---------------------------------------------------------------------------
 
   function buildResult() {
+    var found = discoverImages();
     var result = {
-      images: discoverImages(),
+      images: found.images,
+      alts: found.alts,
+      licenses: readPageLicenses(),
       title: document.title || '',
       isTop: window.top === window.self,
       origin: window.location.origin
@@ -566,6 +578,126 @@
     return result;
   }
 
+  /** Image addresses drawn by the elements a selector matches, and inside them. */
+  function urlsWithin(selector) {
+    var urls = new Set();
+    function add(value) { if (value) urls.add(resolveUrl(value)); }
+    document.querySelectorAll(selector).forEach(function (match) {
+      [match].concat(Array.prototype.slice.call(match.querySelectorAll('*'))).forEach(function (el) {
+        if (el.tagName === 'IMG') [el.currentSrc, el.src, el.getAttribute('data-src')].concat(parseSrcset(el.srcset)).forEach(add);
+        if (el.tagName === 'SOURCE') parseSrcset(el.getAttribute('srcset') || '').forEach(add);
+        if (el.tagName === 'A' && hasImageExtension(el.href)) add(el.href);
+        CSS_IMAGE_PROPERTIES.forEach(function (property) {
+          extractBackgroundUrls(getComputedStyle(el).getPropertyValue(property)).forEach(add);
+        });
+      });
+    });
+    return urls;
+  }
+
+  /**
+   * Apply the user's own rule for this website: only images inside `include`,
+   * none inside `exclude`, and addresses rewritten with `find` / `replace`.
+   */
+  function applySiteRule(result, rules) {
+    // Exactly the host that the rules dialog shows, so no rule can act unseen.
+    var rule = rules && Object.prototype.hasOwnProperty.call(rules, location.hostname) && rules[location.hostname];
+    if (!rule) return;
+    var included = rule.include ? urlsWithin(rule.include) : null;
+    var excluded = rule.exclude ? urlsWithin(rule.exclude) : null;
+    // "Prefer full resolution" may have changed the addresses found on the page.
+    var originals = Object.create(null);
+    (result.aliases || []).forEach(function (alias) { originals[alias.url] = alias.original; });
+    function isIn(urls, url) { return urls.has(url) || urls.has(originals[url]); }
+    result.images = result.images.filter(function (url) {
+      return (!included || isIn(included, url)) && !(excluded && isIn(excluded, url));
+    });
+    if (!rule.find) return;
+    var pattern = new RegExp(rule.find);
+    result.images = Array.from(new Set(result.images.map(function (url) {
+      var changed = isDataUri(url) ? url : resolveUrl(url.replace(pattern, rule.replace || ''));
+      if (changed !== url) {
+        result.aliases = (result.aliases || []).concat({ url: changed, original: url });
+        if (result.alts[url]) result.alts[changed] = result.alts[url];
+      }
+      return changed;
+    })));
+  }
+
+  /** Licence statements (schema.org ImageObject) that search engines read too. */
+  function readPageLicenses() {
+    var licenses = Object.create(null);
+    function text(value) {
+      if (Array.isArray(value)) return text(value[0]);
+      if (value && typeof value === 'object') return text(value.name || value['@id']);
+      return typeof value === 'string' ? value.slice(0, 500) : '';
+    }
+    function visit(node, depth) {
+      if (!node || typeof node !== 'object' || depth > 8) return;
+      if (Array.isArray(node)) { node.forEach(function (entry) { visit(entry, depth + 1); }); return; }
+      var url = [].concat(node['@type']).indexOf('ImageObject') !== -1 && text(node.contentUrl || node.url);
+      var found = { license: text(node.license || node.acquireLicensePage), creator: text(node.creator || node.author), copyright: text(node.copyrightNotice) };
+      if (url && (found.license || found.creator || found.copyright)) licenses[resolveUrl(url)] = found;
+      Object.keys(node).forEach(function (key) { visit(node[key], depth + 1); });
+    }
+    document.querySelectorAll('script[type="application/ld+json"]').forEach(function (script) {
+      try { visit(JSON.parse(script.textContent), 0); } catch (e) { /* sites often publish broken data */ }
+    });
+    return licenses;
+  }
+
+  function readBlobUrl(url) {
+    return fetch(url).then(function (response) { return response.blob(); }).then(function (blob) {
+      if (blob.type.indexOf('image/') !== 0) return '';
+      return new Promise(function (resolve) {
+        var reader = new FileReader();
+        reader.onload = function () { resolve(String(reader.result)); };
+        reader.onerror = function () { resolve(''); };
+        reader.readAsDataURL(blob);
+      });
+    }).catch(function () { return ''; });
+  }
+
+  function readCanvases() {
+    var canvases = Array.prototype.slice.call(document.querySelectorAll('canvas'), 0, MAX_EMBEDDED_IMAGES);
+    return canvases.map(function (canvas) {
+      if (canvas.width < MIN_CANVAS_SIZE || canvas.height < MIN_CANVAS_SIZE) return '';
+      // A canvas holding another site's pixels refuses to be read.
+      try { return canvas.toDataURL('image/png'); } catch (e) { return ''; }
+    }).filter(Boolean);
+  }
+
+  /**
+   * blob: URLs only work inside this page, so replace them with their bytes,
+   * and add the page's canvases.
+   */
+  function embedPageOnlyImages(result) {
+    // Set by live updates, for the next scan only.
+    var isSkipped = globalThis.__idbSkipEmbedded;
+    globalThis.__idbSkipEmbedded = false;
+    if (isSkipped) {
+      result.images = result.images.filter(function (url) { return url.indexOf('blob:') !== 0; });
+      return Promise.resolve();
+    }
+    var blobs = result.images.filter(function (url) { return url.indexOf('blob:') === 0; })
+      .slice(0, MAX_EMBEDDED_IMAGES);
+    return Promise.all(blobs.map(readBlobUrl)).then(function (dataUrls) {
+      var budget = MAX_EMBEDDED_CHARS;
+      function fits(url) {
+        if (!url || url.length > budget) return false;
+        budget -= url.length;
+        return true;
+      }
+      var embedded = Object.create(null);
+      blobs.forEach(function (url, i) { if (fits(dataUrls[i])) embedded[url] = dataUrls[i]; });
+      result.images = result.images.map(function (url) {
+        if (url.indexOf('blob:') !== 0) return url;
+        if (embedded[url] && result.alts[url]) result.alts[embedded[url]] = result.alts[url];
+        return embedded[url] || '';
+      }).filter(Boolean).concat(readCanvases().filter(fits));
+    });
+  }
+
   /**
    * The injected function returns a thenable.  chrome.scripting.executeScript
    * (MV3) awaits the resolved value and passes it back as `result` to the
@@ -580,7 +712,7 @@
     }
 
     try {
-      chrome.storage.local.get('imgdl_preferFullRes', function (cfg) {
+      chrome.storage.local.get(['imgdl_preferFullRes', 'imgdl_siteRules'], function (cfg) {
         try {
           if (cfg && cfg.imgdl_preferFullRes && result.images) {
             var entries = upgradeToLargestWithOriginals(result.images);
@@ -600,7 +732,12 @@
         } catch (e) {
           // Upgrade failure must never break scraping.
         }
-        finish();
+        try {
+          applySiteRule(result, cfg && cfg.imgdl_siteRules);
+        } catch (e) {
+          result.ruleError = e.message;
+        }
+        embedPageOnlyImages(result).then(finish, finish);
       });
     } catch (e) {
       // chrome.storage may be unavailable in some contexts — still resolve.

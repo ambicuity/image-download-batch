@@ -64,10 +64,11 @@
   /**
    * Read the preferences that decide how a batch is named and whether the
    * many-files warning applies.
-   * @param {function} cb — receives {saveFileAs, saveFileName, saveFolderName, doNotBother}
+   * @param {function} cb — receives the naming options, skipDownloaded and doNotBother
    */
   function readBatchPreferences(cb) {
-    var keys = ['imgdl_savefileas', 'imgdl_savefilename', 'imgdl_savefoldername', 'imgdl_donotbother'];
+    var keys = ['imgdl_savefileas', 'imgdl_savefilename', 'imgdl_savefoldername', 'imgdl_donotbother',
+      'imgdl_skipdownloaded', 'imgdl_metadata', 'imgdl_maxsize', 'imgdl_convertfrom', 'imgdl_saveto'];
     try {
       chrome.storage.local.get(keys, function (cfg) {
         cfg = cfg || {};
@@ -75,6 +76,11 @@
           saveFileAs: cfg.imgdl_savefileas || 'SYSTEM_NAME',
           saveFileName: cfg.imgdl_savefilename || '',
           saveFolderName: cfg.imgdl_savefoldername || '',
+          skipDownloaded: !!cfg.imgdl_skipdownloaded,
+          metadata: cfg.imgdl_metadata === 'remove' ? 'remove' : 'keep',
+          // Changing files needs access to their websites, which only the popup can ask for.
+          needsPopup: cfg.imgdl_metadata === 'remove' || Number(cfg.imgdl_maxsize) > 0 ||
+            !!cfg.imgdl_convertfrom || cfg.imgdl_saveto === 'folder',
           doNotBother: !!cfg.imgdl_donotbother
         });
       });
@@ -84,36 +90,17 @@
   }
 
   /**
-   * Download one image using the shared naming rules.
-   * @param {string} url
-   * @param {number} index — 1-based position in the batch
-   * @param {object} options — naming options
-   */
-  function downloadImage(url, index, options) {
-    resolveFinalName(url, url).then(function (resolvedName) {
-      var filename = shapeDownloadFilename({
-        originalName: resolvedName,
-        url: url,
-        index: index,
-        options: options
-      });
-      try {
-        chrome.downloads.download({ url: url, filename: filename, conflictAction: 'uniquify' }, function () {
-          if (chrome.runtime.lastError) { /* skip failed url */ }
-        });
-      } catch (e) {}
-    }).catch(function () { /* skip failed url */ });
-  }
-
-  /**
-   * Download every URL of the batch.
+   * Hand the batch to the download queue, which reports failures and limits
+   * how many downloads run at once.
    * @param {string[]} urls
    * @param {object} options — naming options
+   * @param {object} meta — page details for the filename tokens
    */
-  function downloadBatch(urls, options) {
-    for (var i = 0; i < urls.length; i++) {
-      downloadImage(urls[i], i + 1, options);
-    }
+  function downloadBatch(urls, options, meta) {
+    var entries = urls.map(function (url, i) { return { url: url, index: i + 1, meta: meta }; });
+    enqueueDownloads(entries, options).catch(function (error) {
+      console.error('Could not start the batch download:', error);
+    });
   }
 
   /**
@@ -146,8 +133,9 @@
    * opened the batch is downloaded directly so the feature still works.
    * @param {string[]} urls
    * @param {number} tabId
+   * @param {{incognito: boolean, meta: object}} context
    */
-  function requestConfirmation(urls, tabId) {
+  function requestConfirmation(urls, tabId, context) {
     var stored = false;
     try {
       if (chrome.storage && chrome.storage.session) {
@@ -162,7 +150,9 @@
     }).catch(function () {
       // The UI could not be opened: download the batch directly so the
       // right-click action is not silently lost.
-      readBatchPreferences(function (options) { downloadBatch(urls, options); });
+      readBatchPreferences(function (options) {
+        downloadBatch(urls, Object.assign({}, options, { incognito: context.incognito }), context.meta);
+      });
     });
   }
 
@@ -185,12 +175,14 @@
             if (chrome.runtime.lastError || !results) return;
             var urls = flattenDedupeImages(results);
             if (!urls.length) return;
+            var page = results[0] && results[0].result;
+            var context = { incognito: !!tab.incognito, meta: { title: (page && page.title) || '' } };
             readBatchPreferences(function (options) {
-              if (urls.length > MANY_FILES_THRESHOLD && !options.doNotBother) {
-                requestConfirmation(urls, tab.id);
+              if (options.needsPopup || (urls.length > MANY_FILES_THRESHOLD && !options.doNotBother)) {
+                requestConfirmation(urls, tab.id, context);
                 return;
               }
-              downloadBatch(urls, options);
+              downloadBatch(urls, Object.assign({}, options, { incognito: context.incognito }), context.meta);
             });
           }
         );

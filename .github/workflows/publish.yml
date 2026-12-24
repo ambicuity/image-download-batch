@@ -55,6 +55,8 @@ jobs:
         run: |
           node --test docs/superpowers/tests/bug-regressions.test.cjs
           node --test docs/superpowers/tests/bug-regressions-3.test.cjs
+          node --test docs/superpowers/tests/features.test.cjs
+          node --test docs/superpowers/tests/core.test.cjs
           for t in dedupeUrls filenameTokens flattenDedupeImages upgradeToLargest; do
             node "docs/superpowers/tests/$t.test.cjs"
           done
@@ -62,6 +64,8 @@ jobs:
       - name: Build extension ZIP
         run: |
           chmod +x scripts/build-zip.sh
+          # Only checks that the Firefox package can be built; it is not uploaded.
+          scripts/build-zip.sh "$RUNNER_TEMP/firefox.zip" firefox
           scripts/build-zip.sh "image-download-batch-v${{ steps.version.outputs.version }}.zip"
 
       - uses: actions/upload-artifact@v7

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Choose a folder - Image Download - Batch</title>
+  <link rel="stylesheet" href="popup.css">
+  <link rel="stylesheet" href="popup-features.css">
+  <script src="theme.js"></script>
+</head>
+<body class="folder-page">
+  <main class="folder-card">
+    <h1>Choose where images are saved</h1>
+    <p>Images will go straight into the folder you pick, without passing through Downloads. The browser will ask you to confirm that the extension may write there.</p>
+    <p id="folderStatus" role="status"></p>
+    <button type="button" class="text-button text-button--primary" id="folderPick">Choose folder…</button>
+  </main>
+  <script src="saveFolder.js"></script>
+  <script src="saveFolder-page.js"></script>
+</body>
+</html>

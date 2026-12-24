@@ -155,6 +155,7 @@ function popup3() {
   document.body = new El(); document.head = new El();
   document.getElementById = id => ids[id] || null;
   document.createElement = tag => new El(tag);
+  document.dispatchEvent = () => true;
   const table = {
     '.imgContainer': () => cards(),
     '.imgContainer:not(.excluded)': () => cards(),
@@ -175,6 +176,7 @@ function popup3() {
   const context = vm.createContext({
     document, URL, URLSearchParams, Blob, Set, Uint8Array, TextEncoder, AbortController, atob, unescape,
     encodeURIComponent, Date, Math, JSON, Promise,
+    CustomEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     window: { location: { search: '' } },
     getComputedStyle: () => ({ display: 'none' }),
     setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
@@ -196,6 +198,7 @@ function popup3() {
   });
   vm.runInContext(source('filenameTokens.js'), context);
   vm.runInContext(source('sanitize.js'), context);
+  ['filterTools.js', 'imageProcess.js'].forEach(file => vm.runInContext(source(file), context));
   const code = source('popup.js').replace('  // Boot\n',
     '  // Boot\n globalThis.api = ' + popupApi() + ';\n');
   vm.runInContext(code, context);
@@ -277,7 +280,8 @@ function menu3(opts = {}) {
       executeScript(o, cb) { if (cb) cb([{ result: { images } }]); }
     },
     downloads: {
-      download(o, cb) { downloads.push(o); if (cb) cb(downloads.length); }
+      download(o, cb) { downloads.push(o); if (cb) cb(downloads.length); },
+      search(q, cb) { cb([{ id: q.id, state: 'complete' }]); }
     },
     storage: {
       local: {
@@ -306,11 +310,11 @@ function menu3(opts = {}) {
     action: { openPopup() { uiOpened++; return Promise.resolve(); } },
     sidePanel: { open() { uiOpened++; return Promise.resolve(); } }
   };
-  const context = vm.createContext({ chrome, URL, Promise, console, setTimeout, clearTimeout, AbortController, TextEncoder, TextDecoder });
+  const context = vm.createContext({ chrome, URL, Promise, console, indexedDB: require('./fake-indexeddb.cjs')(), setTimeout, clearTimeout, AbortController, TextEncoder, TextDecoder });
   vm.runInContext(source('filenameTokens.js'), context);
   vm.runInContext(source('sanitize.js'), context);
   if (exists('downloadNaming.js')) vm.runInContext(source('downloadNaming.js'), context);
-  vm.runInContext(source('contextMenu.js'), context);
+  ['imageProcess.js', 'downloadQueue.js', 'contextMenu.js'].forEach(file => vm.runInContext(source(file), context));
   // The menu is registered on install/startup.
   if (installedListener) installedListener({ reason: 'install' });
   return {
@@ -321,8 +325,9 @@ function menu3(opts = {}) {
 }
 
 /** Let the pending promise callbacks of the harness settle. */
-function settle() {
-  return new Promise(resolve => setImmediate(resolve));
+async function settle() {
+  // The queue starts a few downloads at a time, each a few promises long.
+  for (let i = 0; i < 40; i++) await new Promise(resolve => setImmediate(resolve));
 }
 
 /* -------------------------------------------------------------------------- *
@@ -347,7 +352,7 @@ test('R1: a per-card download uses that image’s page index, not a constant 1',
  * R2 — filtered-out selections
  * -------------------------------------------------------------------------- */
 
-test('R2: a selected image hidden by a filter is still downloaded, and an empty visible selection never falls back to "all visible"', () => {
+test('R2: a selected image hidden by a filter is still downloaded, and an empty visible selection never falls back to "all visible"', async () => {
   const p = popup3();
   p.state.allImages = [
     { url: 'https://cdn.test/a.jpg', index: 0, loaded: true, w: 10, h: 10 },
@@ -359,7 +364,7 @@ test('R2: a selected image hidden by a filter is still downloaded, and an empty 
   const bCard = p.cards().find(c => c.getAttribute('imgsrc') === 'https://cdn.test/b.jpg');
   const cb = bCard.querySelector('.imgCheckbox');
   cb.checked = true;
-  cb.fire('change');
+  cb.fire('click');
   assert.deepEqual([...p.state.selectedUrls], ['https://cdn.test/b.jpg']);
 
   // Hide B with the URL filter; only A stays on screen.
@@ -368,7 +373,8 @@ test('R2: a selected image hidden by a filter is still downloaded, and an empty 
   assert.equal(p.cards().length, 1, 'B is filtered out of the grid');
 
   p.triggerDownload();
-  const requests = p.messages.filter(m => m.msg === 'downloadImage');
+  await settle();
+  const requests = p.messages.filter(m => m.msg === 'queueAdd').flatMap(m => m.items);
   assert.equal(requests.length, 1, 'exactly one image is downloaded');
   assert.equal(requests[0].url, 'https://cdn.test/b.jpg', 'the explicitly selected image is downloaded');
 });
@@ -443,6 +449,13 @@ test('R5b: the many-files warning can be disabled, and small batches download im
  * R6 — the worker never falls back to its stored download options
  * -------------------------------------------------------------------------- */
 
+test('the menu opens the UI when files must be changed, which needs site access', async () => {
+  const menu = menu3({ images: ['https://cdn.test/a.jpg'], prefs: { imgdl_metadata: 'remove', imgdl_donotbother: true } });
+  menu.click();
+  await settle();
+  assert.deepEqual([menu.uiOpened, menu.downloads.length], [1, 0]);
+});
+
 test('R6: a download request without an options snapshot uses the worker’s stored options', async () => {
   const w = worker3({
     imgdl_savefileas: 'CUSTOM_NAME',
@@ -461,10 +474,8 @@ test('R6: a download request without an options snapshot uses the worker’s sto
 
 test('R7: the ZIP archive honours the naming preferences and does not nest the subfolder twice', async () => {
   const p = popup3();
-  p.context.JSZip = function () {
-    this.file = () => {};
-    this.generateAsync = async () => new Blob(['zip']);
-  };
+  Object.assign(p.context, { ReadableStream, Response, TextEncoder, TextDecoder });
+  vm.runInContext(source('zipWriter.js'), p.context);
   p.context.fetch = async () => ({ ok: true, blob: async () => new Blob(['a'], { type: 'image/png' }) });
   p.state.downloadOptions.saveFileAs = 'SYSTEM_NAME';
   p.state.downloadOptions.saveFolderName = 'photos';

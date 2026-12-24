@@ -32,11 +32,21 @@ Image Download - Batch finds every image on a web page and lets you download the
 
 • Prefer full resolution — one toggle rewrites thumbnail URLs to their largest originals (Cloudinary, Shopify, WordPress, Imgix, retina @2x/@3x) so you get the real image, not the preview.
 
-• Custom filename templates — name your files with tokens like {name}, {index}, {index:3}, {domain}, {date}, {year}{month}{day}, and {timestamp}.
+• Load more — auto-scroll endless pages, follow gallery links and next pages, scan your other tabs, or paste a list of addresses.
 
-• Advanced filters — filter by size, file type, or URL pattern; sort and select exactly what you need.
+• Precise selection — filter by size, type, colour or a text query, find near-duplicates, or click images right on the page.
 
-• Image conversion — convert between WEBP, PNG, and JPEG on the fly.
+• Download queue — pause, resume and retry, and skip images you already downloaded.
+
+• Convert and resize — save as JPEG, PNG, WebP, AVIF or JPEG XL, and convert HEIC and TIFF.
+
+• Export — ZIP, PDF, CBZ, contact sheet or CSV.
+
+• File names — tokens like {name}, {index:3}, {domain}, {date}, {title} and {width}, with a live preview and saved presets.
+
+• Photo details — remove location and camera data, check for Content Credentials, and see licence details.
+
+• AI tools — find images by description, suggest names, write alt text and read text in images. They use the model built into your browser, where available.
 
 • Copy & export — copy the URLs of selected (or all) images to your clipboard, or export them as a .txt list.
 
@@ -55,7 +65,7 @@ Image Download - Batch finds every image on a web page and lets you download the
 
 ━━ PERMISSIONS ━━
 
-Access to page content is used only to read image URLs on the page you're viewing so it can download them. Nothing leaves your browser.
+The extension reads the page you open it on. It asks for access to other websites only when a feature needs their image files, for example to convert them or make a ZIP. Images are processed on your device. Only "Search by image" sends an image address to Google, after asking you.
 
 Made by Ritesh Rana.
 ```
